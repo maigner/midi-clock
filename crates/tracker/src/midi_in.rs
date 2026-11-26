@@ -16,6 +16,12 @@
 //!
 //! The master's Start, Continue and Stop are also counted into the grid's
 //! `transport`, from where the MIDI clock output repeats them.
+//!
+//! A master that is itself slaved to another clock (a groove box behind a
+//! clock pedal) hands the clock on but says nothing when its own play
+//! button is pressed. Its notes then tell: the first one after a silence
+//! is where its pattern begins, the one, and when none come any more it
+//! has stopped (`note_on`, `play`).
 
 use std::collections::VecDeque;
 
@@ -46,9 +52,31 @@ const PAIR_HISTORY: usize = 32;
 /// Of the `PAIR_HISTORY / 2` gaps that are short in a doubled clock, this
 /// many must be: now and then a copy comes late.
 const PAIR_MIN: usize = 12;
+/// A master followed by its notes has stopped when none came for this much
+/// longer than the longest pause of its pattern so far (beats).
+const NOTE_MARGIN: f64 = 2.0 / 24.0;
+/// No note for a bar and this much more (beats): whatever its pattern, the
+/// master has stopped, and its next note opens a new run.
+const NOTE_OVER: f64 = 0.5;
+/// A note belongs to the tick before it, or to the one that is due within
+/// this part of a tick (the tick's own byte comes first, but the grid is a
+/// fit and may run a little late).
+const NOTE_EARLY: f64 = 0.25;
 /// Tempo range accepted from the input; anything outside is treated as noise.
 const PERIOD_MIN: f64 = 60.0 / 400.0;
 const PERIOD_MAX: f64 = 60.0 / 20.0;
+
+/// What the notes of a master without a transport say about it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Notes {
+    /// None for so long that the next one opens a new run, or none ever.
+    Silent,
+    /// They are coming: the latest note-on and the first of this run.
+    Playing { last: f64, first: f64 },
+    /// None for longer than the pattern pauses: taken as stopped. A note
+    /// that comes soon after all carries the run on.
+    Paused { last: f64, first: f64 },
+}
 
 pub struct MidiFollower {
     grid: Grid,
@@ -77,6 +105,17 @@ pub struct MidiFollower {
     transport: Transport,
     /// The last transport message counted and when it came.
     last_cmd: Option<(Command, f64)>,
+    /// Take a master's notes for its transport while it sends none.
+    follow_notes: bool,
+    notes: Notes,
+    /// The longest pause between two notes of a run so far (beats); `None`
+    /// until a run has lasted a bar.
+    gap_max: Option<f64>,
+    /// The same within the current run.
+    run_gap: f64,
+    /// Counts the times the master began or ceased to play, by its
+    /// transport messages or by its notes, and which it was the last time.
+    play: (u32, bool),
 }
 
 impl MidiFollower {
@@ -96,17 +135,116 @@ impl MidiFollower {
             paired: false,
             transport: Transport::default(),
             last_cmd: None,
+            follow_notes: true,
+            notes: Notes::Silent,
+            gap_max: None,
+            run_gap: 0.0,
+            play: (0, false),
         }
+    }
+
+    /// Whether the notes of a master that sends no Start and Stop are taken
+    /// for its transport (they are unless this says no).
+    pub fn follow_notes(mut self, on: bool) -> Self {
+        self.follow_notes = on;
+        self
     }
 
     pub fn grid(&self) -> Grid {
         Grid { transport: Some(self.transport), ..self.grid }
     }
 
-    /// The master's transport messages so far (equal ones that came twice
-    /// counted once).
-    pub fn transport(&self) -> Transport {
-        self.transport
+    /// How often the master began or ceased to play so far, and whether it
+    /// plays now: by its Start, Continue and Stop (equal ones that came
+    /// twice counted once) or, for a master that sends none, by its notes.
+    /// `(0, false)` until the first.
+    pub fn play(&self) -> (u32, bool) {
+        self.play
+    }
+
+    fn set_play(&mut self, play: bool) {
+        self.play = (self.play.0.wrapping_add(1), play);
+    }
+
+    /// A note-on of the master at monotonic time `t`. While the master has
+    /// sent no transport message, its notes stand in for them: the first
+    /// one after a silence of more than a bar is step one of its pattern,
+    /// so the tick it came with becomes tick 0 of beat 0, the one, as after
+    /// a Start. Returns whether the grid changed.
+    pub fn note_on(&mut self, t: f64) -> bool {
+        if !self.follow_notes || self.transport.last.is_some() || !self.grid.running {
+            return false;
+        }
+        let period = self.grid.period;
+        match self.notes {
+            Notes::Playing { last, first } => {
+                let gap = (t - last) / period;
+                self.run_gap = self.run_gap.max(gap);
+                match self.gap_max {
+                    Some(g) => self.gap_max = Some(g.max(gap)),
+                    // After a bar the pattern has shown how it pauses.
+                    None if (t - first) / period >= self.grid.bar_len as f64 => self.gap_max = Some(self.run_gap),
+                    None => {}
+                }
+                self.notes = Notes::Playing { last: t, first };
+                false
+            }
+            Notes::Paused { last, first } => {
+                // It had not stopped: its pattern pauses longer than known.
+                let gap = (t - last) / period;
+                self.run_gap = self.run_gap.max(gap);
+                self.gap_max = Some(self.gap_max.map_or(gap, |g| g.max(gap)));
+                self.notes = Notes::Playing { last: t, first };
+                self.set_play(true);
+                false
+            }
+            Notes::Silent => {
+                self.notes = Notes::Playing { last: t, first: t };
+                self.run_gap = 0.0;
+                self.set_play(true);
+                self.anchor(t);
+                true
+            }
+        }
+    }
+
+    /// The tick the note at `t` came with becomes tick 0 of beat 0, the
+    /// one. The ticks stay where they are in time and are only counted
+    /// anew, in a new epoch, so that phrases begin there.
+    fn anchor(&mut self, t: f64) {
+        let dt = self.grid.period / 24.0;
+        let rel = ((t - self.grid.t0) / dt + NOTE_EARLY).floor() as i64;
+        let k = self.grid.n0 * 24 + rel;
+        for (j, _) in self.ticks.iter_mut() {
+            *j -= k;
+        }
+        self.next_tick -= k;
+        // The master's clock has been running all along: the clock output
+        // carries on with the tick that is due, whatever its number.
+        self.transport.first_tick = (self.transport.first_tick - k).min(-25);
+        self.grid.t0 += rel as f64 * dt;
+        self.grid.n0 = 0;
+        self.grid.downbeat = 0;
+        self.grid.downbeat_known = true;
+        self.grid.epoch = self.grid.epoch.wrapping_add(1);
+        self.started_beat = true;
+    }
+
+    /// Called with every clock byte: have the notes ceased?
+    fn notes_tick(&mut self, t: f64) {
+        let over = self.grid.bar_len as f64 + NOTE_OVER;
+        match self.notes {
+            Notes::Playing { last, first } => {
+                let silence = (t - last) / self.grid.period;
+                let limit = self.gap_max.map_or(over, |g| (g + NOTE_MARGIN).min(over));
+                if silence > limit {
+                    self.notes = if silence > over { Notes::Silent } else { Notes::Paused { last, first } };
+                    self.set_play(false);
+                }
+            }
+            Notes::Paused { last, .. } if (t - last) / self.grid.period > over => self.notes = Notes::Silent,
+            _ => {}
+        }
     }
 
     /// RMS of the last fit's residuals in seconds: the input's own jitter.
@@ -173,6 +311,9 @@ impl MidiFollower {
         self.last_cmd = Some((c, t));
         self.transport.seq = self.transport.seq.wrapping_add(1);
         self.transport.last = Some(c);
+        // A master with a transport of its own: no more guessing from notes.
+        self.notes = Notes::Silent;
+        self.set_play(c != Command::Stop);
         true
     }
 
@@ -183,6 +324,7 @@ impl MidiFollower {
 
     /// MIDI Clock (0xF8) at monotonic time `t`. Returns whether the grid changed.
     pub fn tick(&mut self, t: f64) -> bool {
+        self.notes_tick(t);
         if let Some(last) = self.last_tick_t {
             let gap = t - last;
             // Doubled clock: every second gap is near zero, and always the
@@ -223,6 +365,7 @@ impl MidiFollower {
             }
             if gap >= SILENCE_S && !self.stopped {
                 // The clock was gone; this is a fresh start of unknown phase.
+                self.notes = Notes::Silent;
                 self.ticks.clear();
                 self.next_tick = 0;
                 self.transport.first_tick = 0;
@@ -295,6 +438,7 @@ impl MidiFollower {
     pub fn idle(&mut self, now: f64) -> bool {
         if self.grid.running && !self.alive(now) {
             self.ticks.clear();
+            self.notes = Notes::Silent;
             return self.set_running(false);
         }
         false
@@ -618,6 +762,141 @@ mod tests {
         assert_eq!(n, 60, "beat numbering drifted");
         assert!(err.abs() < 0.002, "err {err}");
         assert!(g.is_downbeat(60));
+    }
+
+    /// A master as on the studio's cable: slaved to a clock pedal, it sends
+    /// every clock byte twice and no Start or Stop. `notes` are the ticks
+    /// (from 0) on which it plays a note, 3 ms after the tick's own bytes.
+    /// Returns the follower's `play` after every tick.
+    fn slaved_master(f: &mut MidiFollower, p: f64, ticks: std::ops::Range<i64>, notes: &[i64]) -> Vec<(u32, bool)> {
+        let dt = p / 24.0;
+        let mut out = Vec::new();
+        for k in ticks {
+            let t = 100.0 + k as f64 * dt;
+            f.tick(t);
+            f.tick(t + 0.0005);
+            if notes.contains(&k) {
+                f.note_on(t + 0.003);
+                f.note_on(t + 0.004); // two drums at once
+            }
+            out.push(f.play());
+        }
+        out
+    }
+
+    #[test]
+    fn a_master_without_a_transport_is_followed_by_its_notes() {
+        let p = 60.0 / 98.5;
+        let dt = p / 24.0;
+        let at = |k: i64| 100.0 + k as f64 * dt;
+        let mut f = MidiFollower::new(4);
+        // Its clock runs for a while before it plays: the beats are a guess.
+        let play = slaved_master(&mut f, p, 0..500, &[]);
+        assert!(f.paired() && f.grid().running && !f.grid().downbeat_known);
+        assert!(play.iter().all(|&x| x == (0, false)), "nothing said yet");
+        let before = f.grid();
+        // Play is pressed between two beats of that guess: a note on every
+        // beat of its own from tick 507 on, for three bars.
+        let notes: Vec<i64> = (0..12).map(|b| 507 + b * 24).collect();
+        let play = slaved_master(&mut f, p, 500..507 + 12 * 24, &notes);
+        assert_eq!(play[6], (0, false));
+        assert_eq!(play[7], (1, true), "the first note starts it");
+        assert!(play[7..].iter().all(|&x| x == (1, true)), "and it plays on: {:?}", f.play());
+        let g = f.grid();
+        assert_ne!(g.epoch, before.epoch, "a new run");
+        assert!(g.running && g.downbeat_known && g.is_downbeat(0) && g.is_downbeat(4) && !g.is_downbeat(1));
+        // the tick of the first note is beat 0, and the beats stay there
+        for n in [0i64, 1, 5, 11] {
+            let err = g.beat_time(n) - at(507 + n * 24);
+            assert!(err.abs() < 0.0015, "beat {n} off by {} ms", err * 1000.0);
+        }
+        assert!((g.bpm() - 98.5).abs() < 0.2, "bpm {}", g.bpm());
+        // the ticks themselves did not move: the clock output carries on
+        let tr = g.transport.unwrap();
+        assert!(tr.last.is_none() && tr.seq == 0, "no transport message is made up");
+        assert!(tr.first_tick < -24);
+        // It stops after the note of beat 11. That is known when the note of
+        // beat 12 has not come, a little after its tick.
+        let end = 507 + 12 * 24;
+        let play = slaved_master(&mut f, p, end..end + 200, &[]);
+        let stopped = play.iter().position(|&x| x == (2, false)).expect("the notes ceased");
+        assert!((1..=3).contains(&stopped), "known {stopped} ticks after the missing note");
+        assert!(play[stopped..].iter().all(|&x| x == (2, false)));
+        assert_eq!(f.grid().epoch, g.epoch, "the clock runs on as it was");
+        // Started again somewhere else, two bars and a bit later: the one moves there.
+        let again = end + 200 + 5;
+        let notes: Vec<i64> = (0..4).map(|b| again + b * 24).collect();
+        let play = slaved_master(&mut f, p, end + 200..again + 96, &notes);
+        assert_eq!(play[4], (2, false));
+        assert_eq!(play[5], (3, true));
+        let g2 = f.grid();
+        assert_ne!(g2.epoch, g.epoch);
+        let err = g2.beat_time(2) - at(again + 48);
+        assert!(err.abs() < 0.0015, "beat off by {} ms", err * 1000.0);
+        assert!(g2.is_downbeat(0));
+    }
+
+    #[test]
+    fn a_pattern_with_longer_pauses_is_learned_not_restarted() {
+        let p = 0.5;
+        let mut f = MidiFollower::new(4);
+        slaved_master(&mut f, p, 0..200, &[]);
+        // Two bars with a note on every beat, then the pattern changes to
+        // a note every other beat.
+        let mut notes: Vec<i64> = (0..8).map(|b| 200 + b * 24).collect();
+        notes.extend((0..8).map(|b| 200 + 8 * 24 + b * 48));
+        let end = 200 + 8 * 24 + 8 * 48;
+        let play = slaved_master(&mut f, p, 200..end, &notes);
+        let epoch = f.grid().epoch;
+        // one false alarm at the first long pause, taken back by the next
+        // note without moving the one; none after that
+        let changes: Vec<(u32, bool)> = play.windows(2).filter(|w| w[0] != w[1]).map(|w| w[1]).collect();
+        assert_eq!(play[0], (1, true));
+        assert_eq!(changes, [(2, false), (3, true)], "{changes:?}");
+        let g = f.grid();
+        assert_eq!(g.epoch, epoch);
+        assert!((g.beat_time(8) - (100.0 + (200 + 8 * 24) as f64 * p / 24.0)).abs() < 0.0015, "the one stays");
+        // now a stop is known when the note after the longer pause is missing
+        let play = slaved_master(&mut f, p, end..end + 120, &[]);
+        let stopped = play.iter().position(|&x| x == (4, false)).expect("the notes ceased");
+        assert!((1..=3).contains(&stopped), "{stopped}");
+    }
+
+    #[test]
+    fn a_stop_in_the_first_bar_is_known_after_a_bar() {
+        let p = 0.5;
+        let mut f = MidiFollower::new(4);
+        slaved_master(&mut f, p, 0..100, &[]);
+        let play = slaved_master(&mut f, p, 100..400, &[100, 124]);
+        assert_eq!(play[0], (1, true));
+        let stopped = play.iter().position(|&x| x == (2, false)).expect("the notes ceased");
+        // four and a half beats after the last note, whatever the pattern
+        assert!((24 + 108..=24 + 110).contains(&stopped), "{stopped}");
+    }
+
+    #[test]
+    fn a_master_with_a_transport_is_not_second_guessed() {
+        let p = 0.5;
+        let mut f = MidiFollower::new(4);
+        // notes before, during and after: only its Start and Stop count
+        f.start(99.99);
+        assert_eq!(f.play(), (1, true));
+        let play = slaved_master(&mut f, p, 0..300, &[10, 34, 250]);
+        assert!(play.iter().all(|&x| x == (1, true)));
+        let g = f.grid();
+        assert!((g.beat_time(0) - 100.0).abs() < 0.002, "the one is where Start put it");
+        f.stop(200.0);
+        f.stop(200.0005);
+        assert_eq!(f.play(), (2, false));
+        assert!(!f.note_on(200.1));
+        assert_eq!(f.play(), (2, false));
+        f.cont(201.0);
+        assert_eq!(f.play(), (3, true));
+        // and notes can be left out of it by the configuration
+        let mut f = MidiFollower::new(4).follow_notes(false);
+        let play = slaved_master(&mut f, p, 0..300, &[100, 124, 148]);
+        assert!(play.iter().all(|&x| x == (0, false)));
+        assert!(!f.grid().downbeat_known);
     }
 
     #[test]

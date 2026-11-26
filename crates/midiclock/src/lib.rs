@@ -397,6 +397,36 @@ mod tests {
     }
 
     #[test]
+    fn ticks_counted_anew_go_on_without_a_gap() {
+        // A master without a transport is found to have started (its first
+        // note): the follower counts the same ticks anew from there, in a
+        // new epoch. On the wire nothing may show: no tick twice, none
+        // missing, no Start made up.
+        let t = now() - 1.2;
+        let g = master(1, true, 0, None, 0, t);
+        let ev = record(g, |grid, sleep| {
+            sleep(0.093);
+            // tick 131 of the old count (10 ms each) becomes tick 0 of beat 0
+            let anchor = t + 131.0 * 0.01;
+            *grid.lock().unwrap() = Grid { downbeat_known: true, ..master(2, true, 0, None, -131, anchor - 131.0 * 0.01) };
+            assert!((grid.lock().unwrap().beat_time(0) - anchor).abs() < 1e-9);
+            sleep(0.1);
+        });
+        assert_eq!(transport(&ev), [], "{ev:?}");
+        let ticks: Vec<f64> = ev.iter().filter(|e| e.1 == CLOCK).map(|e| e.0).collect();
+        assert!(ticks.len() >= 17, "{} ticks", ticks.len());
+        for w in ticks.windows(2) {
+            let gap = w[1] - w[0];
+            assert!((0.006..0.014).contains(&gap), "a gap of {:.1} ms: {ev:?}", gap * 1000.0);
+        }
+        // and they are the master's ticks: on its 10 ms raster
+        for x in &ticks {
+            let off = ((x - t) / 0.01).fract();
+            assert!(off < 0.3, "{off}");
+        }
+    }
+
+    #[test]
     fn stats_summary_counts_buckets() {
         let s = ClockStats::default();
         s.record(0.00002);

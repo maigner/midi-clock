@@ -1631,6 +1631,8 @@ pub fn run<G: FnMut() -> Grid, S: FnMut() -> std::sync::Arc<Snapshot>>(
     // relative to `n0`: the tracker re-anchors `n0`/`t0` every tempo
     // estimate while beat numbers stay put.
     let mut last_a: Option<i64> = None;
+    // The 16th being waited for when none has been played yet (joining in).
+    let mut aim: Option<i64> = None;
     let mut epoch = u32::MAX;
     // Serial of the last pad hit seen; the first snapshot's is adopted, not
     // played (it may be a tap from before the thread started).
@@ -1710,11 +1712,13 @@ pub fn run<G: FnMut() -> Grid, S: FnMut() -> std::sync::Arc<Snapshot>>(
                 offs_due(&mut pending, tnow);
             }
             last_a = None;
+            aim = None;
             sleep_until(tnow + 0.002);
             continue;
         }
         if started {
             last_a = None;
+            aim = None;
         }
         // Next 16th at or after now + lead, as an absolute 16th index.
         let step_len = g.period / 4.0;
@@ -1736,16 +1740,20 @@ pub fn run<G: FnMut() -> Grid, S: FnMut() -> std::sync::Arc<Snapshot>>(
                     a = m;
                 }
             }
-        } else if started {
+        } else if started || aim == Some(a - 1) {
             // The clock has only just started and its first 16th may be
             // behind us already: an external master's Start is known when
             // its first tick has come, and that tick is the one. Play it
-            // late rather than start without the one.
+            // late rather than start without the one. The same when the
+            // 16th we were about to join in on slipped by in our sleep.
             let m = a - 1;
             let t_missed = g.tick_time(m.div_euclid(4), (m.rem_euclid(4) * 6) as u32) - lead_s;
             if tnow - t_missed <= CATCH_UP_S.min(step_len * 0.5) {
                 a = m;
             }
+        }
+        if last_a.is_none() {
+            aim = Some(a);
         }
         let n = a.div_euclid(4);
         let sub = a.rem_euclid(4);
@@ -2370,7 +2378,7 @@ mod tests {
         // the real follower as the MIDI input thread feeds it, the grid and
         // the remote come out. 240 BPM, the bass on every beat for a whole
         // beat, the sequencer stopped by hand when the master starts.
-        use tracker::{Command, MidiFollower};
+        use tracker::MidiFollower;
         let mut st = SeqState::default();
         for k in [0, 4, 8, 12] {
             st.apply(SeqAction::BassCellDown(0, k));
@@ -2396,15 +2404,15 @@ mod tests {
                 let feed = |f: &mut MidiFollower, t: f64, byte: u8| {
                     sleep_until(t);
                     let t = now();
-                    let cmds = f.transport().seq;
+                    let plays = f.play().0;
                     let changed = match byte {
                         0xFA => f.start(t),
                         0xFC => f.stop(t),
                         _ => f.tick(t),
                     };
-                    let tr = f.transport();
-                    if tr.seq != cmds {
-                        remote.set(tr.last != Some(Command::Stop));
+                    let (serial, play) = f.play();
+                    if serial != plays {
+                        remote.set(play);
                     }
                     if changed {
                         *grid.lock().unwrap() = f.grid();
@@ -2441,6 +2449,83 @@ mod tests {
         assert_eq!(offs.len(), 3, "{offs:?}");
         assert!((offs[2] - 0.6).abs() < 0.008, "{offs:?}");
         assert_eq!(remote.get(), (3, false), "Stop, Start, Stop");
+    }
+
+    #[test]
+    fn a_master_that_only_sends_clock_and_notes_starts_and_stops_the_sequencer() {
+        // As on the studio's cable: the master is slaved to a clock pedal,
+        // hands the clock on (every byte twice) and says nothing when its
+        // play button is pressed. Its notes are all there is. 240 BPM, our
+        // bass on every beat for a whole beat, the sequencer stopped by
+        // hand. The master plays a note on each of its beats for two bars
+        // and a beat, beginning between two beats of the clock as counted
+        // so far.
+        use tracker::MidiFollower;
+        let mut st = SeqState::default();
+        for k in [0, 4, 8, 12] {
+            st.apply(SeqAction::BassCellDown(0, k));
+            st.apply(SeqAction::BassCellDrag(k + 3));
+            st.apply(SeqAction::BassCellUp);
+        }
+        st.apply(SeqAction::TogglePlay);
+        let snap = std::sync::Arc::new(st.snapshot());
+        let grid = std::sync::Mutex::new(Grid::default());
+        let remote = Remote::default();
+        let rec = Recorder(std::sync::Mutex::new(Vec::new()));
+        let stop = AtomicBool::new(false);
+        let stats = SeqStats::default();
+        let dt = 0.25 / 24.0;
+        let begin = now() + 0.02;
+        let first = 55i64; // the tick of the master's first note
+        let beats = 9i64;
+        let t_first = begin + first as f64 * dt;
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let mut f = MidiFollower::new(4);
+                let last = first + beats * 24 + 60;
+                for k in 0..last {
+                    let t_tick = begin + k as f64 * dt;
+                    let note = k >= first && (k - first) % 24 == 0 && (k - first) / 24 < beats;
+                    let mut bytes = vec![(t_tick, 0xF8u8), (t_tick + 0.0005, 0xF8)];
+                    if note {
+                        bytes.push((t_tick + 0.002, 0x90));
+                    }
+                    for (at, byte) in bytes {
+                        sleep_until(at);
+                        let t = now();
+                        let plays = f.play().0;
+                        let changed = if byte == 0xF8 { f.tick(t) } else { f.note_on(t) };
+                        let (serial, play) = f.play();
+                        if serial != plays {
+                            remote.set(play);
+                        }
+                        if changed {
+                            *grid.lock().unwrap() = f.grid();
+                        }
+                    }
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            run(|| *grid.lock().unwrap(), || snap.clone(), &remote, &rec, 0.0, &stop, &stats);
+        });
+        let ev = rec.0.into_inner().unwrap();
+        let ons: Vec<f64> = ev.iter().filter(|e| e.1).map(|e| e.0 - t_first).collect();
+        // Nothing before the master's first note; then our bass on the
+        // beats of its bar, the first a few ms late (the note has to come
+        // first). The phrase is two bars long and begins where the master
+        // began: its second bar is empty, the third is the first again.
+        // The beat after the master's last note is still played, and cut
+        // when the note that should have come with it is missing.
+        let want = [0, 1, 2, 3, 8, 9];
+        assert_eq!(ons.len(), want.len(), "{ons:?}");
+        assert!((0.0..0.015).contains(&ons[0]), "the one comes with the master's first note: {ons:?}");
+        for (on, beat) in ons.iter().zip(want).skip(1) {
+            assert!((on - beat as f64 * 0.25).abs() < 0.008, "beat {beat}: {ons:?}");
+        }
+        let offs: Vec<f64> = ev.iter().filter(|e| !e.1).map(|e| e.0 - t_first).collect();
+        let cut = offs.last().unwrap() - beats as f64 * 0.25;
+        assert!((0.0..0.06).contains(&cut), "the stray note is cut {:.0} ms into the beat: {offs:?}", cut * 1000.0);
+        assert_eq!(remote.get(), (2, false));
     }
 
     #[test]

@@ -222,11 +222,16 @@ pub struct Midi {
     /// Send everything else that arrives there (notes, controllers, ...) on
     /// to the output.
     pub thru: bool,
+    /// A master that sends clock but never Start or Stop (one that is
+    /// itself slaved to another clock) is taken to play while its notes
+    /// come: the first after a silence is the one and starts the
+    /// sequencers, and they stop when the notes cease.
+    pub follow_notes: bool,
 }
 
 impl Default for Midi {
     fn default() -> Self {
-        Self { enabled: true, device: "hw:CARD=US2x2,0,0".into(), lead_ms: 1.5, send_start_stop: true, in_device: "hw:CARD=US2x2,0,0".into(), thru: true }
+        Self { enabled: true, device: "hw:CARD=US2x2,0,0".into(), lead_ms: 1.5, send_start_stop: true, in_device: "hw:CARD=US2x2,0,0".into(), thru: true, follow_notes: true }
     }
 }
 

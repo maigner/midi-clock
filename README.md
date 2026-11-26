@@ -129,6 +129,26 @@ other tabs show nothing in the top bar but xruns:
   clock on the output and no Start. A Start makes the tick after it beat
   one, for the click and for the sequencers, whose phrases begin there;
   **ONE** names beat one when the master never said Start.
+- **A master that only sends clock and notes** (`[midi] follow_notes`, on by
+  default): a groove box that is itself slaved to another clock, such as a
+  Circuit Tracks behind a clock pedal, hands the clock on but sends no
+  Start or Stop when its own play button is pressed. Its notes then tell.
+  The first note after a silence of more than a bar is taken as step one
+  of its pattern: the tick it came with becomes the one, the sequencers'
+  phrases begin there and the sequencers start. When its notes stay away
+  for longer than its pattern has paused so far (a bar and a half beat at
+  most, and that long while the pattern is not yet known, in its first
+  bar), it has stopped and the sequencers stop; what they played on the
+  beat that showed it is cut short. A pattern that turns out to pause
+  longer costs one such false stop, taken back by its next note without
+  moving the one. What cannot be told from notes: a master that plays but
+  sends none (every track muted) counts as stopped, a note played by hand
+  on the stopped master counts as a start, and a stop followed by a start
+  within about a bar is not noticed as one, so the one stays where it
+  was: leave the master stopped for more than a bar before starting it
+  again. A master that has sent a Start, Continue or Stop once is believed
+  from then on and its notes are not looked at. The clock output is not
+  touched by any of this, and no Start or Stop is made up there.
 - **MIDI thru** (`[midi] thru`, on by default, in every mode): notes,
   controllers and everything else arriving on the MIDI input go on to the
   MIDI output, merged with the clock and the sequencers' notes. Only the
@@ -141,8 +161,9 @@ other tabs show nothing in the top bar but xruns:
   green while the sequencers play. Pads tapped on the DRUMS tab sound
   either way. The sequencers play after every start of the program.
   A master on the MIDI input presses the same button from afar, in every
-  mode: its Start or Continue starts the sequencers, its Stop stops them,
-  and the button shows it. The last word counts, the master's or yours:
+  mode: its Start or Continue starts the sequencers, its Stop stops them
+  (for a master that sends neither, its notes coming and ceasing do, see
+  above), and the button shows it. The last word counts, the master's or yours:
   stop them by hand while the master plays, or start them while it is
   stopped (in MIDI IN mode they then wait for its clock). A master that
   only sends clock leaves them as they are.

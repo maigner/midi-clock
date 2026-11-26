@@ -448,6 +448,7 @@ fn main() -> Result<()> {
         let shared = shared.clone();
         let seq_remote = seq_remote.clone();
         let bar_len = cfg.tempo.bar_len;
+        let follow_notes = cfg.midi.follow_notes;
         let prio = cfg.realtime.midi_priority;
         thread::Builder::new()
             .name("midi-in".into())
@@ -455,7 +456,7 @@ fn main() -> Result<()> {
                 for w in rtio::rt::setup_thread("midi-in", prio, cpu) {
                     eprintln!("warning: {w}");
                 }
-                let mut f = MidiFollower::new(bar_len);
+                let mut f = MidiFollower::new(bar_len).follow_notes(follow_notes);
                 let mut parser = rtio::midi::Parser::default();
                 let mut buf = [0u8; 256];
                 // Ticks that queued up before we listened would all carry
@@ -477,7 +478,7 @@ fn main() -> Result<()> {
                             let mut changed = false;
                             let mut msgs = 0;
                             let mut sent = 0;
-                            let cmds = f.transport().seq;
+                            let plays = f.play().0;
                             for &b in &buf[..n] {
                                 let c = match b {
                                     rtio::midi::CLOCK => f.tick(t),
@@ -492,6 +493,12 @@ fn main() -> Result<()> {
                                     _ => {
                                         if let Some(msg) = parser.push(b) {
                                             wire.record(msg, t);
+                                            // A note-on: a master without a
+                                            // transport shows by its notes
+                                            // that it plays.
+                                            if msg.len() == 3 && msg[0] & 0xF0 == 0x90 && msg[2] > 0 {
+                                                changed |= f.note_on(t);
+                                            }
                                             if let Some(out) = &thru {
                                                 sent += u64::from(out.send(msg).is_ok());
                                             }
@@ -509,12 +516,13 @@ fn main() -> Result<()> {
                             if sent > 0 {
                                 shared.midi_thru.fetch_add(sent, Ordering::Relaxed);
                             }
-                            // The master's Start or Continue starts the
-                            // sequencers, its Stop stops them, before the
-                            // grid that goes with it is out.
-                            let tr = f.transport();
-                            if tr.seq != cmds {
-                                seq_remote.set(tr.last != Some(tracker::Command::Stop));
+                            // The master began or ceased to play (its
+                            // Start, Continue or Stop, or its notes): the
+                            // sequencers start or stop with it, before
+                            // the grid that goes with it is out.
+                            let (serial, play) = f.play();
+                            if serial != plays {
+                                seq_remote.set(play);
                             }
                             if changed {
                                 let old = **live.midi_in_grid.load();
@@ -945,8 +953,10 @@ fn main() -> Result<()> {
             let shift = shared.midi_in_shift_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
             let jit = shared.midi_in_jitter_us.load(Ordering::Relaxed) as f64 / 1000.0;
             // The master's last transport message and how many it sent.
-            let cmd = match g.transport {
-                Some(tracker::Transport { seq, last: Some(c), .. }) => format!(" {c:?} #{seq}"),
+            let cmd = match (g.transport, seq_remote.get()) {
+                (Some(tracker::Transport { seq, last: Some(c), .. }), _) => format!(" {c:?} #{seq}"),
+                // no transport message, but its notes came or ceased
+                (_, (serial, play)) if serial > 0 => format!(" notes {} #{serial}", if play { "play" } else { "rest" }),
                 _ => String::new(),
             };
             match g.state {
