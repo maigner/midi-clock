@@ -219,7 +219,7 @@ fn main() -> Result<()> {
         std::thread::spawn(move || {
             let stats = SeqStats::default();
             let get_grid = || *live.lock().unwrap();
-            sequencer::run(get_grid, || snap.load_full(), &out, 0.0, &stop, &stats);
+            sequencer::run(get_grid, || snap.load_full(), &sequencer::Remote::default(), &out, 0.0, &stop, &stats);
         })
     };
     let mut ticks = 0u64;

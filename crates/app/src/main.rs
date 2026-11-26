@@ -374,12 +374,16 @@ fn main() -> Result<()> {
     };
     let seq_snapshot = Arc::new(arc_swap::ArcSwap::from_pointee(seq_state.snapshot()));
     let seq_stats = Arc::new(sequencer::SeqStats::default());
+    // The master's Start and Stop start and stop the sequencers too: the
+    // MIDI input thread says so here, in every tempo mode.
+    let seq_remote = Arc::new(sequencer::Remote::default());
     let seq_thread = match (&midi, cfg.sequencer.enabled) {
         (Some(midi), true) => {
             let midi = midi.clone();
             let live = live.clone();
             let shared = shared.clone();
             let snap = seq_snapshot.clone();
+            let remote = seq_remote.clone();
             let stats = seq_stats.clone();
             let lead = (cfg.midi.lead_ms + cfg.sequencer.lead_ms) / 1000.0;
             let prio = cfg.realtime.sequencer_priority;
@@ -390,7 +394,7 @@ fn main() -> Result<()> {
                         for w in rtio::rt::setup_thread("sequencer", prio, cpu) {
                             eprintln!("warning: {w}");
                         }
-                        sequencer::run(|| **live.grid.load(), || snap.load_full(), &*midi, lead, &shared.stop, &stats);
+                        sequencer::run(|| **live.grid.load(), || snap.load_full(), &remote, &*midi, lead, &shared.stop, &stats);
                     })
                     .expect("spawn sequencer thread"),
             )
@@ -442,6 +446,7 @@ fn main() -> Result<()> {
     let midi_in_thread = midi_in.zip(wire_in.clone()).map(|(mut port, wire)| {
         let live = live.clone();
         let shared = shared.clone();
+        let seq_remote = seq_remote.clone();
         let bar_len = cfg.tempo.bar_len;
         let prio = cfg.realtime.midi_priority;
         thread::Builder::new()
@@ -472,6 +477,7 @@ fn main() -> Result<()> {
                             let mut changed = false;
                             let mut msgs = 0;
                             let mut sent = 0;
+                            let cmds = f.transport().seq;
                             for &b in &buf[..n] {
                                 let c = match b {
                                     rtio::midi::CLOCK => f.tick(t),
@@ -502,6 +508,13 @@ fn main() -> Result<()> {
                             }
                             if sent > 0 {
                                 shared.midi_thru.fetch_add(sent, Ordering::Relaxed);
+                            }
+                            // The master's Start or Continue starts the
+                            // sequencers, its Stop stops them, before the
+                            // grid that goes with it is out.
+                            let tr = f.transport();
+                            if tr.seq != cmds {
+                                seq_remote.set(tr.last != Some(tracker::Command::Stop));
                             }
                             if changed {
                                 let old = **live.midi_in_grid.load();
@@ -754,6 +767,7 @@ fn main() -> Result<()> {
         let ucfg = cfg.ui();
         let midi_on = cfg.midi.enabled && !args.no_midi;
         let seq_snapshot = seq_snapshot.clone();
+        let seq_remote = seq_remote.clone();
         let seq_path = seq_path.clone();
         let key_est = key_est.clone();
         Some(
@@ -767,7 +781,19 @@ fn main() -> Result<()> {
                     let manual = std::cell::RefCell::new(manual);
                     let seq = std::cell::RefCell::new(Arc::new(seq_state));
                     let seq_dirty = std::cell::Cell::new(None::<f64>);
+                    // The master started or stopped the sequencers (the
+                    // playing thread has obeyed already): the model and
+                    // the button follow. Nothing to save.
+                    let follow_master = || {
+                        let (serial, play) = seq_remote.get();
+                        if seq.borrow().remote != serial {
+                            let mut arc = seq.borrow_mut();
+                            Arc::make_mut(&mut arc).apply(sequencer::SeqAction::Remote(serial, play));
+                            seq_snapshot.store(Arc::new(arc.snapshot()));
+                        }
+                    };
                     let status = || {
+                        follow_master();
                         // Save patterns one second after the last edit.
                         if let Some(t) = seq_dirty.get() {
                             if rtio::now() - t > 1.0 {
@@ -801,6 +827,8 @@ fn main() -> Result<()> {
                         }
                     };
                     let act = |a: Action| {
+                        // a touch counts from what the master said last
+                        follow_master();
                         let now = rtio::now();
                         let mut manual = manual.borrow_mut();
                         match a {

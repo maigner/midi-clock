@@ -103,6 +103,12 @@ impl MidiFollower {
         Grid { transport: Some(self.transport), ..self.grid }
     }
 
+    /// The master's transport messages so far (equal ones that came twice
+    /// counted once).
+    pub fn transport(&self) -> Transport {
+        self.transport
+    }
+
     /// RMS of the last fit's residuals in seconds: the input's own jitter.
     pub fn residual_s(&self) -> f64 {
         self.residual

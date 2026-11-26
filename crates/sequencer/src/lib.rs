@@ -10,12 +10,13 @@
 //! always starts on a "1".
 //!
 //! `SeqState` is the editable model (UI thread), `Snapshot` what the
-//! real-time thread plays, `run` the thread.
+//! real-time thread plays, `run` the thread. `Remote` is how an external
+//! master starts and stops the sequencers with its own Start and Stop.
 
 pub mod generate;
 pub mod theory;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rtio::{now, sleep_until, MidiOut};
 use serde::{Deserialize, Serialize};
@@ -303,6 +304,9 @@ pub struct PadHit {
 pub struct Snapshot {
     pub pattern: Pattern,
     pub playing: bool,
+    /// Serial of the last `Remote` command that `playing` takes into
+    /// account. A newer one overrules `playing` until the model has it.
+    pub remote: u32,
     pub bass: Bass,
     pub drums: Drums,
     pub hit: Option<PadHit>,
@@ -412,6 +416,9 @@ pub enum SeqAction {
     /// Change a parameter of the selected track, or of the selected step in edit mode.
     Adjust(Param, i32),
     TogglePlay,
+    /// The master started (true) or stopped the sequencers: the `Remote`
+    /// command with this serial.
+    Remote(u32, bool),
     ToggleMute,
     ToggleEdit,
     /// Clear the selected track (or the selected step in edit mode).
@@ -535,6 +542,8 @@ pub struct SeqState {
     /// Absolute step index (bar * STEPS + step) in edit mode.
     pub selected_step: Option<usize>,
     pub playing: bool,
+    /// Serial of the last `Remote` command applied (0: none yet).
+    pub remote: u32,
     pub bass: Bass,
     /// Bar of the bass phrase shown on screen.
     pub bass_bar: usize,
@@ -597,6 +606,7 @@ impl Default for SeqState {
             edit: false,
             selected_step: None,
             playing: true,
+            remote: 0,
             bass: Bass::default(),
             bass_bar: 0,
             bass_bar_lock: false,
@@ -635,6 +645,7 @@ impl SeqState {
         Snapshot {
             pattern: self.patterns[self.current].clone(),
             playing: self.playing,
+            remote: self.remote,
             bass: self.bass.clone(),
             drums: self.drums.clone(),
             hit: self.hit,
@@ -837,6 +848,12 @@ impl SeqState {
             SeqAction::TogglePlay => {
                 self.playing = !self.playing;
                 true
+            }
+            SeqAction::Remote(serial, play) => {
+                let changed = self.remote != serial || self.playing != play;
+                self.remote = serial;
+                self.playing = play;
+                changed
             }
             SeqAction::ToggleMute => {
                 let tr = &mut self.patterns[cur].tracks[self.track];
@@ -1496,6 +1513,43 @@ pub struct SeqStats {
     pub errors: AtomicU64,
 }
 
+/// An external master's say in whether the sequencers play: its Start or
+/// Continue starts them, its Stop stops them, as the button on the screen
+/// does. The thread that hears the master calls `set`. The playing thread
+/// obeys at once; the owner of the `SeqState` takes the command into the
+/// model when it gets to it (`SeqAction::Remote`), and from then on the
+/// model is in charge again, so the sequencers can still be started and
+/// stopped by hand until the master's next command.
+#[derive(Default)]
+pub struct Remote(AtomicU32);
+
+impl Remote {
+    /// The master started (true) or stopped. One thread only may call this.
+    pub fn set(&self, play: bool) {
+        let serial = match (self.0.load(Ordering::Relaxed) >> 1).wrapping_add(1) & (u32::MAX >> 1) {
+            0 => 1,
+            s => s,
+        };
+        self.0.store(serial << 1 | u32::from(play), Ordering::Relaxed);
+    }
+
+    /// Serial of the last command (0: there was none yet) and whether it
+    /// was a start.
+    pub fn get(&self) -> (u32, bool) {
+        let v = self.0.load(Ordering::Relaxed);
+        (v >> 1, v & 1 == 1)
+    }
+
+    /// Whether the sequencers play: what `snap` says, unless the master
+    /// has spoken since.
+    fn playing(&self, snap: &Snapshot) -> bool {
+        match self.get() {
+            (serial, play) if serial != snap.remote => play,
+            _ => snap.playing,
+        }
+    }
+}
+
 /// `Pending::epoch` of a note-off at a fixed time (a pad hit): never
 /// re-anchored to the grid.
 const NO_EPOCH: u32 = u32::MAX;
@@ -1556,13 +1610,15 @@ pub const NOTE_LEAD_RANGE: (i32, i32) = (-50, 150);
 /// A 16th the grid moved into the past (a phase correction pulled the beat
 /// earlier while the sequencer was waiting for it) is still played, up to
 /// this late, or half a step if that is less. Later than that the grid
-/// really jumped (a relock) and the step is skipped.
+/// really jumped (a relock) and the step is skipped. The same goes for the
+/// 16th a clock starts on, when the start is only known afterwards.
 const CATCH_UP_S: f64 = 0.06;
 
 /// The sequencer thread body. Runs until `stop` is set.
 pub fn run<G: FnMut() -> Grid, S: FnMut() -> std::sync::Arc<Snapshot>>(
     mut get_grid: G,
     mut get_snapshot: S,
+    remote: &Remote,
     midi: &dyn NoteOut,
     base_lead_s: f64,
     stop: &AtomicBool,
@@ -1579,8 +1635,8 @@ pub fn run<G: FnMut() -> Grid, S: FnMut() -> std::sync::Arc<Snapshot>>(
     // Serial of the last pad hit seen; the first snapshot's is adopted, not
     // played (it may be a tap from before the thread started).
     let mut last_hit: Option<u64> = None;
-    // Whether the last snapshot was playing: stopping the sequencer by hand
-    // silences what rings at once.
+    // Whether the sequencer was playing at the last look: stopping it (by
+    // hand or by the master's Stop) silences what rings at once.
     let mut was_playing = true;
     let all_off = |pending: &mut Vec<Pending>| {
         for p in pending.drain(..) {
@@ -1608,6 +1664,13 @@ pub fn run<G: FnMut() -> Grid, S: FnMut() -> std::sync::Arc<Snapshot>>(
         }
         let g = get_grid();
         let snap = get_snapshot();
+        let playing = remote.playing(&snap);
+        // The clock (re)started since the last look, whether or not the
+        // sequencer plays.
+        let started = g.running && g.epoch != epoch;
+        if started {
+            epoch = g.epoch;
+        }
         let lead_s = base_lead_s + snap.note_lead_ms as f64 / 1000.0;
         let tnow = now();
         if g.running {
@@ -1623,12 +1686,13 @@ pub fn run<G: FnMut() -> Grid, S: FnMut() -> std::sync::Arc<Snapshot>>(
                 }
             }
         }
-        // Stopped by hand: the notes still ringing end now, not when their
-        // length runs out (a clock that stops lets them finish).
-        if was_playing && !snap.playing {
+        // Stopped, by hand or by the master: the notes still ringing end
+        // now, not when their length runs out (a clock that just stops
+        // lets them finish).
+        if was_playing && !playing {
             all_off(&mut pending);
         }
-        was_playing = snap.playing;
+        was_playing = playing;
         // A pad tapped on the screen plays at once, clock or no clock.
         let serial = snap.hit.map_or(0, |h| h.serial);
         if let (Some(h), Some(last)) = (snap.hit, last_hit) {
@@ -1640,7 +1704,7 @@ pub fn run<G: FnMut() -> Grid, S: FnMut() -> std::sync::Arc<Snapshot>>(
         last_hit = Some(serial);
         // Note-offs are due regardless of the clock state.
         let next_off = pending.iter().map(|p| p.t_off).fold(f64::INFINITY, f64::min);
-        if !g.running || !snap.playing {
+        if !g.running || !playing {
             delayed.clear();
             if !pending.is_empty() && next_off <= tnow {
                 offs_due(&mut pending, tnow);
@@ -1649,8 +1713,7 @@ pub fn run<G: FnMut() -> Grid, S: FnMut() -> std::sync::Arc<Snapshot>>(
             sleep_until(tnow + 0.002);
             continue;
         }
-        if g.epoch != epoch {
-            epoch = g.epoch;
+        if started {
             last_a = None;
         }
         // Next 16th at or after now + lead, as an absolute 16th index.
@@ -1672,6 +1735,16 @@ pub fn run<G: FnMut() -> Grid, S: FnMut() -> std::sync::Arc<Snapshot>>(
                 if tnow - t_missed <= CATCH_UP_S.min(step_len * 0.5) {
                     a = m;
                 }
+            }
+        } else if started {
+            // The clock has only just started and its first 16th may be
+            // behind us already: an external master's Start is known when
+            // its first tick has come, and that tick is the one. Play it
+            // late rather than start without the one.
+            let m = a - 1;
+            let t_missed = g.tick_time(m.div_euclid(4), (m.rem_euclid(4) * 6) as u32) - lead_s;
+            if tnow - t_missed <= CATCH_UP_S.min(step_len * 0.5) {
+                a = m;
             }
         }
         let n = a.div_euclid(4);
@@ -2047,7 +2120,7 @@ mod tests {
                 sleep_until(t0 + 1.02); // one bar plus a bit
                 stop.store(true, Ordering::Relaxed);
             });
-            run(|| grid, || snap.clone(), &rec, 0.0, &stop, &stats);
+            run(|| grid, || snap.clone(), &Remote::default(), &rec, 0.0, &stop, &stats);
         });
         let ev = rec.0.into_inner().unwrap();
         let ons: Vec<_> = ev.iter().filter(|e| e.1).collect();
@@ -2092,7 +2165,7 @@ mod tests {
                 sleep_until(t0 + 1.02);
                 stop.store(true, Ordering::Relaxed);
             });
-            run(get_grid, || snap.clone(), &rec, 0.0, &stop, &stats);
+            run(get_grid, || snap.clone(), &Remote::default(), &rec, 0.0, &stop, &stats);
         });
         let ev = rec.0.into_inner().unwrap();
         let ons: Vec<f64> = ev.iter().filter(|e| e.1).map(|e| e.0 - t0).collect();
@@ -2124,7 +2197,7 @@ mod tests {
                 sleep_until(t0 + 0.9);
                 stop.store(true, Ordering::Relaxed);
             });
-            run(get_grid, || snap.clone(), &rec, 0.0, &stop, &stats);
+            run(get_grid, || snap.clone(), &Remote::default(), &rec, 0.0, &stop, &stats);
         });
         let ev = rec.0.into_inner().unwrap();
         let ons: Vec<f64> = ev.iter().filter(|e| e.1).map(|e| e.0 - t0).collect();
@@ -2164,7 +2237,7 @@ mod tests {
                 sleep_until(t0 + 0.9);
                 stop.store(true, Ordering::Relaxed);
             });
-            run(|| g, get_snapshot, &rec, 0.0, &stop, &stats);
+            run(|| g, get_snapshot, &Remote::default(), &rec, 0.0, &stop, &stats);
         });
         let ev = rec.0.into_inner().unwrap();
         let ons: Vec<f64> = ev.iter().filter(|e| e.1).map(|e| e.0 - t0).collect();
@@ -2174,6 +2247,200 @@ mod tests {
         assert!(ons[0].abs() < 0.004 && (ons[1] - 0.25).abs() < 0.004 && (ons[2] - 0.75).abs() < 0.004, "{ons:?}");
         // beat 1's note would ring until 0.5: it is cut when the stop is seen
         assert!((offs[1] - 0.35).abs() < 0.006, "the ringing note should end at the stop: {offs:?}");
+    }
+
+    #[test]
+    fn the_master_starts_and_stops_the_sequencer_and_so_does_the_button() {
+        use SeqAction as A;
+        let remote = Remote::default();
+        let mut st = SeqState::default();
+        assert_eq!(remote.get(), (0, false), "no command yet");
+        assert!(remote.playing(&st.snapshot()), "without a command the model decides");
+        // the master stops: the playing thread obeys before the model knows
+        remote.set(false);
+        assert_eq!(remote.get(), (1, false));
+        assert!(st.playing && !remote.playing(&st.snapshot()));
+        // an edit meanwhile publishes a snapshot that still says "playing":
+        // the master's word stands
+        st.apply(A::ToggleStep(0, 0));
+        assert!(!remote.playing(&st.snapshot()));
+        // the model takes the command in; nothing more to do the second time
+        let (serial, play) = remote.get();
+        assert!(st.apply(A::Remote(serial, play)) && !st.playing);
+        assert!(!st.apply(A::Remote(serial, play)));
+        assert!(!A::Remote(serial, play).view_only(), "the playing thread must hear of it");
+        assert!(!remote.playing(&st.snapshot()));
+        // started again by hand while the master stays stopped
+        assert!(st.apply(A::TogglePlay) && st.playing);
+        assert!(remote.playing(&st.snapshot()));
+        // and stopped by hand; the master's Start (or Continue) starts it
+        assert!(st.apply(A::TogglePlay) && !st.playing);
+        remote.set(true);
+        assert!(remote.playing(&st.snapshot()));
+        let (serial, play) = remote.get();
+        assert_eq!((serial, play), (2, true));
+        assert!(st.apply(A::Remote(serial, play)) && st.playing);
+        // a Start while it plays changes nothing but is still taken in
+        remote.set(true);
+        let (serial, play) = remote.get();
+        assert!(remote.playing(&st.snapshot()));
+        assert!(st.apply(A::Remote(serial, play)) && st.playing && st.remote == 3);
+        // stopped by hand while the master plays
+        assert!(st.apply(A::TogglePlay));
+        assert!(!remote.playing(&st.snapshot()));
+        // the serial never comes back to "none yet"
+        let r = Remote(AtomicU32::new(u32::MAX));
+        r.set(false);
+        assert_eq!(r.get(), (1, false));
+    }
+
+    #[test]
+    fn the_masters_stop_silences_the_sequencer_and_its_start_brings_it_back() {
+        // As `stopping_the_sequencer_silences_it_...`, but the stop and the
+        // start come from the master while the snapshot stays as it is (the
+        // screen has not caught up, or there is none).
+        let mut st = SeqState::default();
+        for k in [0, 4, 8, 12] {
+            st.apply(SeqAction::BassCellDown(0, k));
+            st.apply(SeqAction::BassCellDrag(k + 3));
+            st.apply(SeqAction::BassCellUp);
+        }
+        let snap = std::sync::Arc::new(st.snapshot());
+        let t0 = now() + 0.05;
+        let g = Grid { running: true, epoch: 1, t0, n0: 0, period: 0.25, ..Grid::default() };
+        let remote = Remote::default();
+        let rec = Recorder(std::sync::Mutex::new(Vec::new()));
+        let stop = AtomicBool::new(false);
+        let stats = SeqStats::default();
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                sleep_until(t0 + 0.35);
+                remote.set(false);
+                sleep_until(t0 + 0.70);
+                remote.set(true);
+                sleep_until(t0 + 0.9);
+                stop.store(true, Ordering::Relaxed);
+            });
+            run(|| g, || snap.clone(), &remote, &rec, 0.0, &stop, &stats);
+        });
+        let ev = rec.0.into_inner().unwrap();
+        let ons: Vec<f64> = ev.iter().filter(|e| e.1).map(|e| e.0 - t0).collect();
+        let offs: Vec<f64> = ev.iter().filter(|e| !e.1).map(|e| e.0 - t0).collect();
+        // beats 0 and 1, nothing on beat 2, back in on beat 3
+        assert_eq!(ons.len(), 3, "{ons:?}");
+        assert!(ons[0].abs() < 0.004 && (ons[1] - 0.25).abs() < 0.004 && (ons[2] - 0.75).abs() < 0.004, "{ons:?}");
+        // beat 1's note would ring until 0.5: it is cut when the Stop comes
+        assert!((offs[1] - 0.35).abs() < 0.006, "the ringing note should end at the stop: {offs:?}");
+    }
+
+    #[test]
+    fn a_clock_that_starts_right_now_gets_its_first_step() {
+        // An external master: the grid starts running when the first tick
+        // after Start has come, and that tick is beat 0. The sequencer hears
+        // of it a moment later and must still play the one.
+        let mut st = SeqState::default();
+        st.apply(SeqAction::ToggleStep(0, 0));
+        st.apply(SeqAction::ToggleStep(0, 1));
+        let snap = std::sync::Arc::new(st.snapshot());
+        let t0 = now() + 0.05;
+        let stopped = Grid { running: false, epoch: 1, period: 0.25, ..Grid::default() };
+        let started = Grid { running: true, epoch: 2, t0, n0: 0, period: 0.25, downbeat_known: true, ..Grid::default() };
+        // the grid is published 3 ms after its first beat
+        let get_grid = || if now() < t0 + 0.003 { stopped } else { started };
+        let rec = Recorder(std::sync::Mutex::new(Vec::new()));
+        let stop = AtomicBool::new(false);
+        let stats = SeqStats::default();
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                sleep_until(t0 + 0.15);
+                stop.store(true, Ordering::Relaxed);
+            });
+            run(get_grid, || snap.clone(), &Remote::default(), &rec, 0.002, &stop, &stats);
+        });
+        let ev = rec.0.into_inner().unwrap();
+        let ons: Vec<f64> = ev.iter().filter(|e| e.1).map(|e| e.0 - t0).collect();
+        assert_eq!(ons.len(), 2, "steps 0 and 1: {ons:?}");
+        assert!((0.0..0.012).contains(&ons[0]), "the one, a little late: {ons:?}");
+        assert!((ons[1] - 0.0625 + 0.002).abs() < 0.004, "{ons:?}");
+    }
+
+    #[test]
+    fn a_master_on_the_midi_input_starts_the_sequencer_on_the_one_and_stops_it() {
+        // The whole way from the wire: clock ticks, Start and Stop go into
+        // the real follower as the MIDI input thread feeds it, the grid and
+        // the remote come out. 240 BPM, the bass on every beat for a whole
+        // beat, the sequencer stopped by hand when the master starts.
+        use tracker::{Command, MidiFollower};
+        let mut st = SeqState::default();
+        for k in [0, 4, 8, 12] {
+            st.apply(SeqAction::BassCellDown(0, k));
+            st.apply(SeqAction::BassCellDrag(k + 3));
+            st.apply(SeqAction::BassCellUp);
+        }
+        st.apply(SeqAction::TogglePlay);
+        assert!(!st.playing);
+        let snap = std::sync::Arc::new(st.snapshot());
+        let grid = std::sync::Mutex::new(Grid::default());
+        let remote = Remote::default();
+        let rec = Recorder(std::sync::Mutex::new(Vec::new()));
+        let stop = AtomicBool::new(false);
+        let stats = SeqStats::default();
+        let dt = 0.25 / 24.0;
+        let begin = now() + 0.02;
+        // Start after 30 ticks of a stopped master, Stop 0.6 s later
+        let t_start = begin + 30.0 * dt + 0.004;
+        let t_stop = t_start + 0.6;
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let mut f = MidiFollower::new(4);
+                let feed = |f: &mut MidiFollower, t: f64, byte: u8| {
+                    sleep_until(t);
+                    let t = now();
+                    let cmds = f.transport().seq;
+                    let changed = match byte {
+                        0xFA => f.start(t),
+                        0xFC => f.stop(t),
+                        _ => f.tick(t),
+                    };
+                    let tr = f.transport();
+                    if tr.seq != cmds {
+                        remote.set(tr.last != Some(Command::Stop));
+                    }
+                    if changed {
+                        *grid.lock().unwrap() = f.grid();
+                    }
+                };
+                feed(&mut f, begin - 0.005, 0xFC);
+                for k in 0..30 {
+                    feed(&mut f, begin + k as f64 * dt, 0xF8);
+                }
+                feed(&mut f, t_start - 0.001, 0xFA);
+                let mut k = 0;
+                while t_start + k as f64 * dt < t_stop - 0.002 {
+                    feed(&mut f, t_start + k as f64 * dt, 0xF8);
+                    k += 1;
+                }
+                feed(&mut f, t_stop, 0xFC);
+                // the master's clock runs on while it is stopped
+                for j in 0..24 {
+                    feed(&mut f, t_start + (k + j) as f64 * dt, 0xF8);
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            run(|| *grid.lock().unwrap(), || snap.clone(), &remote, &rec, 0.0, &stop, &stats);
+        });
+        let ev = rec.0.into_inner().unwrap();
+        let ons: Vec<f64> = ev.iter().filter(|e| e.1).map(|e| e.0 - t_start).collect();
+        let offs: Vec<f64> = ev.iter().filter(|e| !e.1).map(|e| e.0 - t_start).collect();
+        // beats 0, 1 and 2 of the master's bar; nothing before its Start
+        // (stopped by hand, and no clock), nothing after its Stop
+        assert_eq!(ons.len(), 3, "{ons:?}");
+        assert!((0.0..0.012).contains(&ons[0]), "the one comes with the first tick: {ons:?}");
+        assert!((ons[1] - 0.25).abs() < 0.008 && (ons[2] - 0.5).abs() < 0.008, "{ons:?}");
+        // the note of beat 2 would ring until 0.75: the Stop ends it
+        assert_eq!(offs.len(), 3, "{offs:?}");
+        assert!((offs[2] - 0.6).abs() < 0.008, "{offs:?}");
+        assert_eq!(remote.get(), (3, false), "Stop, Start, Stop");
     }
 
     #[test]
@@ -2266,7 +2533,7 @@ mod tests {
                 sleep_until(t0 + 2.02);
                 stop.store(true, Ordering::Relaxed);
             });
-            run(|| grid, || snap.clone(), &rec, 0.0, &stop, &stats);
+            run(|| grid, || snap.clone(), &Remote::default(), &rec, 0.0, &stop, &stats);
         });
         let ev = rec.0.into_inner().unwrap();
         let ons: Vec<_> = ev.iter().filter(|e| e.1).collect();
@@ -2417,7 +2684,7 @@ mod tests {
                 sleep_until(t0 + 1.02);
                 stop.store(true, Ordering::Relaxed);
             });
-            run(|| grid, || snap.clone(), &rec, 0.0, &stop, &stats);
+            run(|| grid, || snap.clone(), &Remote::default(), &rec, 0.0, &stop, &stats);
         });
         let ev = rec.0.into_inner().unwrap();
         let step = 0.0625;
@@ -2464,7 +2731,7 @@ mod tests {
                 sleep_until(t0 + 0.3);
                 stop.store(true, Ordering::Relaxed);
             });
-            run(|| grid, || cur.lock().unwrap().clone(), &rec, 0.0, &stop, &stats);
+            run(|| grid, || cur.lock().unwrap().clone(), &Remote::default(), &rec, 0.0, &stop, &stats);
         });
         let ev = rec.0.into_inner().unwrap();
         assert_eq!(ev.len(), 2, "{ev:?}");

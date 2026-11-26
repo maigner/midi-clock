@@ -140,6 +140,12 @@ other tabs show nothing in the top bar but xruns:
   16th, at the place in the phrase the clock is at. The button is outlined
   green while the sequencers play. Pads tapped on the DRUMS tab sound
   either way. The sequencers play after every start of the program.
+  A master on the MIDI input presses the same button from afar, in every
+  mode: its Start or Continue starts the sequencers, its Stop stops them,
+  and the button shows it. The last word counts, the master's or yours:
+  stop them by hand while the master plays, or start them while it is
+  stopped (in MIDI IN mode they then wait for its clock). A master that
+  only sends clock leaves them as they are.
 - **Switching** is seamless in both directions: MANUAL takes over the running
   grid unchanged; AUTO continues from the manual grid and lets onsets correct
   it from there, which is also a quick way to get the tracker onto a known
