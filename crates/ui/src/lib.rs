@@ -104,6 +104,9 @@ pub struct Session {
     bpm_at: f64,
     /// The MIDI page's clock tempos, input and output, as printed.
     wire_bpm: [Steady; 2],
+    /// A finger rests on the MIDI page: its picture stays as it is, so that
+    /// what went by can be read.
+    hold: bool,
 }
 
 /// Time constant of the smoothing of the big tempo number.
@@ -193,6 +196,7 @@ impl Session {
             bpm_printed: 0.0,
             bpm_at: 0.0,
             wire_bpm: [Steady::default(); 2],
+            hold: false,
         }
     }
 
@@ -247,6 +251,8 @@ impl Session {
                 self.press_t = t;
                 self.last_repeat = t;
                 let hit = self.screen.hit(lx, ly, self.page).filter(|h| !matches!(h, Hit::Button(b) if !b.visible(mode, self.key_auto)));
+                // Anywhere on the MIDI page but on a tab: hold the picture.
+                self.hold = self.page == Page::Midi && hit.is_none();
                 match hit {
                     Some(Hit::Button(Button::PageTempo)) => self.page = Page::Tempo,
                     Some(Hit::Button(Button::PageKey)) => self.page = Page::Key,
@@ -340,6 +346,7 @@ impl Session {
             TouchEvent::Up { .. } => {
                 self.pressed = None;
                 self.finger = None;
+                self.hold = false;
                 self.drag_y = None;
                 if let Some(pc) = self.pending.take() {
                     act(Action::Seq(SeqAction::BassSet(pc.row, pc.step)));
@@ -355,6 +362,7 @@ impl Session {
     pub fn release(&mut self) {
         self.pressed = None;
         self.finger = None;
+        self.hold = false;
         self.drag_y = None;
         self.cell_drag = None;
         self.pending = None;
@@ -394,6 +402,17 @@ impl Session {
         self.seq = Some(status.seq.clone());
         self.key_auto = status.seq.key.auto;
         self.key_known = effective_key(&status.seq.key, status.key.as_ref()).is_some();
+        // A finger held on the MIDI page freezes the picture that was on
+        // screen when it came down; the page only says so, once.
+        if self.hold && self.page == Page::Midi {
+            if let Some(view) = self.last_view.as_mut().filter(|v| v.page() == Page::Midi) {
+                if !view.freeze() {
+                    return false;
+                }
+                self.screen.render(&mut self.canvas, view);
+                return true;
+            }
+        }
         let dt = (now - self.bpm_at).clamp(0.0, 1.0);
         let bpm_shown = self.shown_bpm(now, status);
         let mut status = Status { bpm_shown: Some(bpm_shown), ..status.clone() };

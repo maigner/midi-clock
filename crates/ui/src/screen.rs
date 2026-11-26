@@ -849,11 +849,26 @@ pub struct View {
     settings: Option<SettingsView>,
     key: Option<KeyView>,
     midi: Option<MidiView>,
+    /// The picture is being held still by a finger (MIDI page).
+    frozen: bool,
     /// Where the finger is, drawn as a marker (calibration aid).
     pub touch: Option<(i32, i32)>,
 }
 
 impl View {
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    /// Mark the picture as held still (and take the finger's marker off
+    /// it, which would cover what is to be read). False if it already was.
+    pub fn freeze(&mut self) -> bool {
+        let fresh = !self.frozen;
+        self.frozen = true;
+        self.touch = None;
+        fresh
+    }
+
     /// (bar on screen, playing bar) of the sequence page, if built.
     pub fn seq_bars(&self) -> Option<(usize, Option<usize>)> {
         self.seq.as_ref().map(|q| (q.bar, q.play.map(|(b, _)| b)))
@@ -957,6 +972,7 @@ impl View {
             settings: (page == Page::Settings).then(|| SettingsView::build(s)),
             key: (page == Page::Key).then(|| KeyView::build(s)),
             midi: (page == Page::Midi).then(|| MidiView::build(s)),
+            frozen: false,
             touch,
         }
     }
@@ -1585,8 +1601,14 @@ impl Screen {
                 }
             }
             Page::Key | Page::Lead | Page::Bass | Page::Drums | Page::Settings | Page::Midi => {
+                // (the MIDI page held still by a finger says so)
+                let mut right = w - m;
+                if v.frozen {
+                    self.text(c, "FROZEN", Point::new(right, cy), s, YELLOW, Alignment::Right);
+                    right -= 7 * 10 * s as i32;
+                }
                 if v.xruns > 0 {
-                    self.text(c, &format!("XRUNS {}", v.xruns), Point::new(w - m, cy), s, RED, Alignment::Right);
+                    self.text(c, &format!("XRUNS {}", v.xruns), Point::new(right, cy), s, RED, Alignment::Right);
                 }
             }
         }
@@ -2865,6 +2887,69 @@ mod tests {
         st.now += 0.04;
         st.wire_in = Some(Activity { clock: true, clock_bpm: Some(120.0), ..Activity::default() });
         assert!(ses.frame(st.now, &st, &mut |a: Action| got.push(a)));
+    }
+
+    #[test]
+    fn a_finger_held_on_the_midi_page_freezes_the_picture() {
+        use crate::{Action, Session, TouchEvent, UiConfig};
+        let (w, h) = (1280usize, 800usize);
+        let screen = Screen::new(w, h);
+        let mut ses = Session::new(&UiConfig::default(), Canvas::new(w, h, w * 4, PixelFormat::XRGB8888, Rotation::R0));
+        ses.set_page(Page::Midi);
+        let mut none = |_: Action| {};
+        let lines = |ses: &Session| ses.last_view.as_ref().unwrap().midi.as_ref().unwrap().ports[0].lines.len();
+        // anything yellow in the top bar: the word FROZEN
+        let says_frozen = |ses: &Session| ses.canvas().bytes().chunks_exact(4).take(w * (h * 13 / 100)).any(|b| Rgb888::new(b[2], b[1], b[0]) == YELLOW);
+        let mut st = status();
+        st.live.running = false;
+        st.wire_in = Some(wire(st.now, &[(0.5, [0x90, 60, 100])]));
+        assert!(ses.frame(st.now, &st, &mut none));
+        assert_eq!(lines(&ses), 2);
+        assert!(!says_frozen(&ses));
+        // a finger comes down on the log, and more arrives: the picture is
+        // drawn once more, to say that it is frozen, with what it showed
+        let p = screen.midi_cols[0].log.center();
+        ses.touch(TouchEvent::Down { x: p.x, y: p.y, t: st.now }, Mode::Auto, &mut none);
+        st.now += 0.04;
+        st.wire_in = Some(wire(st.now, &[(0.54, [0x90, 60, 100]), (0.3, [0x80, 60, 0]), (0.01, [0x91, 62, 100])]));
+        assert!(ses.frame(st.now, &st, &mut none));
+        let held = ses.last_view.clone().unwrap();
+        assert!(held.frozen && held.touch.is_none(), "no finger marker over what is to be read");
+        assert_eq!(lines(&ses), 2);
+        assert!(says_frozen(&ses));
+        // then it stays as it is whatever goes by, also under a moving finger
+        for k in 0..50u8 {
+            st.now += 0.04;
+            st.wire_in = Some(wire(st.now, &[(0.02, [0x92, k, 100])]));
+            if k == 10 {
+                ses.touch(TouchEvent::Move { x: p.x + 40, y: p.y - 60, t: st.now }, Mode::Auto, &mut none);
+            }
+            ses.tick(st.now, &mut none);
+            assert!(!ses.frame(st.now, &st, &mut none), "redrawn while held");
+        }
+        assert_eq!(ses.last_view.as_ref(), Some(&held));
+        // the finger lifts: the page is live again
+        ses.touch(TouchEvent::Up { t: st.now }, Mode::Auto, &mut none);
+        st.now += 0.04;
+        st.wire_in = Some(wire(st.now, &[(0.6, [0x90, 60, 100]), (0.3, [0x80, 60, 0]), (0.01, [0x91, 62, 100])]));
+        assert!(ses.frame(st.now, &st, &mut none));
+        assert!(!ses.last_view.as_ref().unwrap().frozen && !says_frozen(&ses));
+        assert_eq!(lines(&ses), 4);
+        // a finger on a tab holds nothing (here the MIDI tab itself) ...
+        let tab = screen.buttons.iter().find(|(b, _)| *b == Button::PageMidi).unwrap().1.center();
+        ses.touch(TouchEvent::Down { x: tab.x, y: tab.y, t: st.now }, Mode::Auto, &mut none);
+        assert!(!ses.hold);
+        ses.touch(TouchEvent::Up { t: st.now }, Mode::Auto, &mut none);
+        // ... nor does one on another page, and a touch panel that goes away lets go
+        ses.set_page(Page::Settings);
+        ses.touch(TouchEvent::Down { x: p.x, y: p.y, t: st.now }, Mode::Auto, &mut none);
+        assert!(!ses.hold);
+        ses.touch(TouchEvent::Up { t: st.now }, Mode::Auto, &mut none);
+        ses.set_page(Page::Midi);
+        ses.touch(TouchEvent::Down { x: p.x, y: p.y, t: st.now }, Mode::Auto, &mut none);
+        assert!(ses.hold);
+        ses.release();
+        assert!(!ses.hold);
     }
 
     #[test]

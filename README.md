@@ -384,6 +384,10 @@ accented, as on the machine); the kit has swing.
 
 - What the MIDI input (left) and the MIDI output (right) are carrying right
   now, as it is on the wire. Nothing can be set here.
+- **Hold to read**: a finger resting anywhere on the page freezes the
+  picture as it was when the finger came down (`FROZEN` shows in the top
+  bar); lift it and the page is live again. Nothing is lost meanwhile: the
+  page then shows the latest messages as always.
 - **Clock**: the tempo of the clock ticks themselves (24 to the beat),
   green while ticks go by, `NO CLOCK` without them. A master that sends
   every tick twice shows twice the tempo here, while the TEMPO tab shows
