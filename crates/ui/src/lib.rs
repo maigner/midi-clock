@@ -518,6 +518,7 @@ fn dispatch(b: Button, t: f64, act: &mut impl FnMut(Action)) {
         Button::Plus1 => Action::Nudge(1.0),
         Button::Plus5 => Action::Nudge(5.0),
         Button::StartStop => Action::ToggleRun,
+        Button::SeqStartStop => Action::Seq(SeqAction::TogglePlay),
         Button::KeyAuto => Action::Seq(SeqAction::KeyAuto(true)),
         Button::KeyManual => Action::Seq(SeqAction::KeyAuto(false)),
         Button::KeyRoot(pc) => Action::Seq(SeqAction::KeyRoot(pc)),

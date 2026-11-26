@@ -107,7 +107,7 @@ other tabs show nothing in the top bar but xruns:
             TEMPO STRENGTH 0.41       CONF ██████░░
                  ● ○ ○ ○
  [ -5 ] [ -1 ] [    TAP    ] [ +1 ] [ +5 ]     only in MANUAL
- [   STOP   ]                        MIDI 12k TICKS
+ [   STOP   ]        MIDI 12k TICKS       [ STOP SEQ ]
 ```
 
 - **AUTO** (default): the microphone drives the clock as described above. The
@@ -134,6 +134,12 @@ other tabs show nothing in the top bar but xruns:
   MIDI output, merged with the clock and the sequencers' notes. Only the
   clock itself is not copied: it is used for the timing and sent afresh.
   Active sensing and System Exclusive messages over 64 bytes are left out.
+- **STOP SEQ / START SEQ** (every mode): the sequencers (lead, bass, drums)
+  keep quiet while the clock, the click and the MIDI clock run on. Stopping
+  ends the notes that ring at once; starting again joins in on the next
+  16th, at the place in the phrase the clock is at. The button is outlined
+  green while the sequencers play. Pads tapped on the DRUMS tab sound
+  either way. The sequencers play after every start of the program.
 - **Switching** is seamless in both directions: MANUAL takes over the running
   grid unchanged; AUTO continues from the manual grid and lets onsets correct
   it from there, which is also a quick way to get the tracker onto a known

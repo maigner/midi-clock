@@ -1579,6 +1579,9 @@ pub fn run<G: FnMut() -> Grid, S: FnMut() -> std::sync::Arc<Snapshot>>(
     // Serial of the last pad hit seen; the first snapshot's is adopted, not
     // played (it may be a tap from before the thread started).
     let mut last_hit: Option<u64> = None;
+    // Whether the last snapshot was playing: stopping the sequencer by hand
+    // silences what rings at once.
+    let mut was_playing = true;
     let all_off = |pending: &mut Vec<Pending>| {
         for p in pending.drain(..) {
             if !midi.note_off(p.channel, p.note) {
@@ -1620,6 +1623,12 @@ pub fn run<G: FnMut() -> Grid, S: FnMut() -> std::sync::Arc<Snapshot>>(
                 }
             }
         }
+        // Stopped by hand: the notes still ringing end now, not when their
+        // length runs out (a clock that stops lets them finish).
+        if was_playing && !snap.playing {
+            all_off(&mut pending);
+        }
+        was_playing = snap.playing;
         // A pad tapped on the screen plays at once, clock or no clock.
         let serial = snap.hit.map_or(0, |h| h.serial);
         if let (Some(h), Some(last)) = (snap.hit, last_hit) {
@@ -2123,6 +2132,48 @@ mod tests {
         assert_eq!(ons.len(), 4, "{ons:?}");
         assert!((ons[1] - 0.24).abs() < 0.004, "beat 1 should play right after the shift: {ons:?}");
         assert!((ons[2] - 0.47).abs() < 0.004 && (ons[3] - 0.72).abs() < 0.004, "{ons:?}");
+    }
+
+    #[test]
+    fn stopping_the_sequencer_silences_it_and_starting_rejoins_the_grid() {
+        // Bass on every beat at 240 BPM, each note a whole beat long. The
+        // sequencer is stopped 100 ms into beat 1 and started again just
+        // before beat 3 while the clock runs on.
+        let mut st = SeqState::default();
+        for k in [0, 4, 8, 12] {
+            st.apply(SeqAction::BassCellDown(0, k));
+            st.apply(SeqAction::BassCellDrag(k + 3));
+            st.apply(SeqAction::BassCellUp);
+        }
+        assert!(st.playing, "the sequencer plays unless stopped");
+        let on = std::sync::Arc::new(st.snapshot());
+        assert!(st.apply(SeqAction::TogglePlay) && !st.playing);
+        let off = std::sync::Arc::new(st.snapshot());
+        assert!(st.apply(SeqAction::TogglePlay) && st.playing);
+        let t0 = now() + 0.05;
+        let g = Grid { running: true, epoch: 1, t0, n0: 0, period: 0.25, ..Grid::default() };
+        let get_snapshot = || {
+            let t = now() - t0;
+            if (0.35..0.70).contains(&t) { off.clone() } else { on.clone() }
+        };
+        let rec = Recorder(std::sync::Mutex::new(Vec::new()));
+        let stop = AtomicBool::new(false);
+        let stats = SeqStats::default();
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                sleep_until(t0 + 0.9);
+                stop.store(true, Ordering::Relaxed);
+            });
+            run(|| g, get_snapshot, &rec, 0.0, &stop, &stats);
+        });
+        let ev = rec.0.into_inner().unwrap();
+        let ons: Vec<f64> = ev.iter().filter(|e| e.1).map(|e| e.0 - t0).collect();
+        let offs: Vec<f64> = ev.iter().filter(|e| !e.1).map(|e| e.0 - t0).collect();
+        // beats 0 and 1, nothing on beat 2, back in on beat 3
+        assert_eq!(ons.len(), 3, "{ons:?}");
+        assert!(ons[0].abs() < 0.004 && (ons[1] - 0.25).abs() < 0.004 && (ons[2] - 0.75).abs() < 0.004, "{ons:?}");
+        // beat 1's note would ring until 0.5: it is cut when the stop is seen
+        assert!((offs[1] - 0.35).abs() < 0.006, "the ringing note should end at the stop: {offs:?}");
     }
 
     #[test]

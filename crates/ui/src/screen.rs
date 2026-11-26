@@ -123,6 +123,8 @@ pub enum Button {
     StartStop,
     /// Pressed on the first beat of a bar: that beat is the one.
     One,
+    /// The sequencer plays along with the clock, or keeps quiet.
+    SeqStartStop,
     // Key page
     KeyAuto,
     KeyManual,
@@ -222,7 +224,8 @@ impl Button {
             | Button::Plus1
             | Button::Plus5
             | Button::StartStop
-            | Button::One => Some(Page::Tempo),
+            | Button::One
+            | Button::SeqStartStop => Some(Page::Tempo),
             Button::KeyAuto | Button::KeyManual | Button::KeyRoot(_) | Button::KeyScale(_) => Some(Page::Key),
             Button::Generate(Instrument::Lead) | Button::Clear(Instrument::Lead) => Some(Page::Lead),
             Button::Generate(Instrument::Bass) | Button::Clear(Instrument::Bass) => Some(Page::Bass),
@@ -532,7 +535,8 @@ pub struct DrumView {
     labels: [String; DRUMS],
     muted: [bool; DRUMS],
     solo: [bool; DRUMS],
-    /// The instrument hits on the 16th the clock is on: its pad lights.
+    /// The instrument hits on the 16th the clock is on (and the sequencer
+    /// plays): its pad lights.
     lit: [bool; DRUMS],
     drum: usize,
     bars: u8,
@@ -565,7 +569,7 @@ impl DrumView {
             labels[i] = drum_name(dr.note);
             muted[i] = dr.muted;
             solo[i] = dr.solo;
-            lit[i] = play.is_some_and(|(b, k)| dr.steps.get(b * STEPS + k).is_some_and(|st| st.on)) && d.audible(i);
+            lit[i] = st.playing && play.is_some_and(|(b, k)| dr.steps.get(b * STEPS + k).is_some_and(|st| st.on)) && d.audible(i);
         }
         let dr = &d.drums[sel];
         DrumView {
@@ -838,6 +842,8 @@ pub struct View {
     running: bool,
     /// The one is known (set by hand or proven), so the ONE button is lit.
     one_known: bool,
+    /// The sequencer plays when the clock runs (its start/stop button).
+    seq_playing: bool,
     /// The KEY page is on AUTO (its hand-set controls are hidden).
     key_auto: bool,
     /// A key is known (the generators work).
@@ -948,6 +954,7 @@ impl View {
             stats,
             running: live.running,
             one_known: live.downbeat_known,
+            seq_playing: s.seq.playing,
             key_auto: s.seq.key.auto,
             key_known: effective_key(&s.seq.key, s.key.as_ref()).is_some(),
             pressed,
@@ -973,8 +980,11 @@ pub struct Screen {
     state_k: u32,
     /// Width of the level meter in the top bar.
     meter_w: i32,
-    /// Left edge of the free space in the tempo page's bottom row.
+    /// Left edge of the free space in the tempo page's bottom row (right
+    /// of the clock's START / STOP), and its right edge (left of the
+    /// sequencer's).
     stats_x: i32,
+    stats_end: i32,
     /// Horizontal centre of the tempo readout.
     bpm_cx: i32,
     /// Centre of the clock state in the top bar (TEMPO page).
@@ -1086,6 +1096,10 @@ impl Screen {
         let hb = h - m - yb;
         buttons.push((Button::StartStop, rect(m, yb, 2 * unit + m, hb)));
         let stats_x = 3 * m + 2 * unit;
+        // The sequencer's own start/stop at the right of that row, in every mode.
+        let seq_w = 2 * unit + m;
+        buttons.push((Button::SeqStartStop, rect(w - m - seq_w, yb, seq_w, hb)));
+        let stats_end = w - 2 * m - seq_w;
         // --- key page ------------------------------------------------------------------
         // AUTO / MANUAL where the tempo page has them, the key's name at the
         // right of them, and underneath the twelve roots in a row, then the
@@ -1275,6 +1289,7 @@ impl Screen {
             state_k,
             meter_w,
             stats_x,
+            stats_end,
             bpm_cx,
             state_cx,
             key_strip,
@@ -1466,6 +1481,7 @@ impl Screen {
                 Button::Plus5 => ("+5".into(), None),
                 Button::StartStop => (if v.running { "STOP" } else { "START" }.into(), None),
                 Button::One => ("ONE".into(), v.one_known.then_some(mode_color(v.mode))),
+                Button::SeqStartStop => (if v.seq_playing { "STOP SEQ" } else { "START SEQ" }.into(), v.seq_playing.then_some(GREEN)),
                 Button::KeyAuto => ("AUTO".into(), (v.key_auto).then_some(AUTO)),
                 Button::KeyManual => ("MANUAL".into(), (!v.key_auto).then_some(MANUAL)),
                 Button::KeyRoot(pc) => (PITCH_NAMES[*pc as usize].into(), key.and_then(|q| q.key).filter(|k| k.root == *pc).map(|_| MANUAL)),
@@ -1682,13 +1698,13 @@ impl Screen {
             let _ = Circle::new(Point::new(x, lamp_y - d / 2), d as u32).into_styled(PrimitiveStyle::with_fill(col)).draw(c);
             x += d + gap;
         }
-        // --- stats (bottom row, right) ----------------------------------------
+        // --- stats (bottom row, left of the sequencer's start/stop) -------------
         let yb = (h as f64 * 0.83) as i32;
         let hb = h - m - yb;
         let k = s.max(2) - 1;
-        let avail = w - m - if v.mode == Mode::Manual { self.stats_x } else { m };
+        let avail = self.stats_end - if v.mode == Mode::Manual { self.stats_x } else { m };
         if (v.stats.len() as i32) * 10 * k as i32 <= avail {
-            self.text(c, &v.stats, Point::new(w - m, yb + hb / 2), k, DIM, Alignment::Right);
+            self.text(c, &v.stats, Point::new(self.stats_end, yb + hb / 2), k, DIM, Alignment::Right);
         }
     }
 
@@ -2540,6 +2556,20 @@ mod tests {
         ses.touch(TouchEvent::Down { x: tap.x, y: tap.y, t: 9.7 }, Mode::Manual, &mut act);
         ses.touch(TouchEvent::Up { t: 9.8 }, Mode::Manual, &mut act);
         assert_eq!(got, vec![Action::Tap(9.7 - UiConfig::default().tap_offset_s)]);
+        // the sequencer's start/stop is there in every mode, and a stopped
+        // sequencer is a different picture
+        for (mode, t) in [(Mode::Auto, 9.82), (Mode::Manual, 9.86), (Mode::MidiIn, 9.90)] {
+            got.clear();
+            let mut act = |a: Action| got.push(a);
+            let sq = screen.buttons.iter().find(|(b, _)| *b == Button::SeqStartStop).unwrap().1.center();
+            ses.touch(TouchEvent::Down { x: sq.x, y: sq.y, t }, mode, &mut act);
+            ses.touch(TouchEvent::Up { t: t + 0.02 }, mode, &mut act);
+            assert_eq!(got, vec![Action::Seq(TogglePlay)], "{mode:?}");
+        }
+        let mut stopped = (*st.seq).clone();
+        assert!(stopped.apply(TogglePlay) && !stopped.playing);
+        let stopped = Status { seq: std::sync::Arc::new(stopped), ..st.clone() };
+        assert_ne!(View::build(&st, None), View::build(&stopped, None));
         // the key page: roots and scales only by hand
         got.clear();
         let mut act = |a: Action| got.push(a);

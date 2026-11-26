@@ -38,8 +38,14 @@ const SNAP_S: f64 = 0.03;
 /// Two ticks closer than this are never two real ticks (that would be
 /// over 800 bpm): a device that sends every clock byte twice.
 const DUP_GAP: f64 = 0.003;
+/// Two equal transport messages closer than this are one message that
+/// came twice (seconds).
+const DUP_CMD_GAP: f64 = 0.02;
 /// Gaps looked at to decide whether the ticks come doubled.
 const PAIR_HISTORY: usize = 32;
+/// Of the `PAIR_HISTORY / 2` gaps that are short in a doubled clock, this
+/// many must be: now and then a copy comes late.
+const PAIR_MIN: usize = 12;
 /// Tempo range accepted from the input; anything outside is treated as noise.
 const PERIOD_MIN: f64 = 60.0 / 400.0;
 const PERIOD_MAX: f64 = 60.0 / 20.0;
@@ -53,6 +59,8 @@ pub struct MidiFollower {
     /// Ticks while stopped only measure the tempo; they get their own count.
     idle_tick: i64,
     last_tick_t: Option<f64>,
+    /// Time of the last tick that was counted (not dropped as a copy).
+    kept_t: Option<f64>,
     /// The last tempo measured, so a restart runs from its first tick.
     prior_period: Option<f64>,
     /// A Stop was received and no Start/Continue since.
@@ -79,6 +87,7 @@ impl MidiFollower {
             next_tick: 0,
             idle_tick: 0,
             last_tick_t: None,
+            kept_t: None,
             prior_period: None,
             stopped: false,
             started_beat: false,
@@ -114,6 +123,7 @@ impl MidiFollower {
         self.ticks.clear();
         self.next_tick = 0;
         self.last_tick_t = None;
+        self.kept_t = None;
         self.started_beat = true;
         self.transport.first_tick = 0;
         // The grid restarts on the first tick; until then keep it stopped so
@@ -130,6 +140,7 @@ impl MidiFollower {
         self.stopped = false;
         self.ticks.clear();
         self.last_tick_t = None;
+        self.kept_t = None;
         self.transport.first_tick = self.next_tick;
         true
     }
@@ -147,10 +158,10 @@ impl MidiFollower {
     }
 
     /// Count a transport message of the master. False for the second of two
-    /// equal messages closer than `DUP_GAP`: a device that sends every byte
-    /// twice still starts and stops its slaves once.
+    /// equal messages closer than `DUP_CMD_GAP`: a device that sends every
+    /// byte twice still starts and stops its slaves once.
     fn command(&mut self, c: Command, t: f64) -> bool {
-        if self.last_cmd.is_some_and(|(c0, t0)| c0 == c && (t - t0).abs() < DUP_GAP) {
+        if self.last_cmd.is_some_and(|(c0, t0)| c0 == c && (t - t0).abs() < DUP_CMD_GAP) {
             return false;
         }
         self.last_cmd = Some((c, t));
@@ -168,17 +179,19 @@ impl MidiFollower {
     pub fn tick(&mut self, t: f64) -> bool {
         if let Some(last) = self.last_tick_t {
             let gap = t - last;
-            // Doubled clock: a strict alternation of near-zero and real
-            // gaps. Decided over `PAIR_HISTORY` gaps so that USB delivering
-            // a few ticks in one burst does not look like it.
+            // Doubled clock: every second gap is near zero, and always the
+            // same second. Decided over `PAIR_HISTORY` gaps so that USB
+            // delivering a few ticks in one burst does not look like it.
             let short = gap < DUP_GAP;
             self.gaps.push_back(short);
             while self.gaps.len() > PAIR_HISTORY {
                 self.gaps.pop_front();
             }
             if self.gaps.len() == PAIR_HISTORY {
-                let alternating = self.gaps.iter().zip(self.gaps.iter().skip(1)).all(|(a, b)| a != b);
-                let none_short = self.gaps.iter().all(|&g| !g);
+                let shorts = |from: usize| self.gaps.iter().skip(from).step_by(2).filter(|&&g| g).count();
+                let (even, odd) = (shorts(0), shorts(1));
+                let alternating = even.max(odd) >= PAIR_MIN && even.min(odd) == 0;
+                let none_short = even + odd == 0;
                 if alternating && !self.paired {
                     // Half of the ticks counted so far were duplicates.
                     self.paired = true;
@@ -193,7 +206,12 @@ impl MidiFollower {
                     self.prior_period = self.prior_period.map(|p| p / 2.0);
                 }
             }
-            if self.paired && short {
+            // The copy of a doubled tick usually follows within a
+            // millisecond, but a sender busy with notes holds it back by
+            // several: whatever comes within half a tick of the tick
+            // counted last is its copy, not a tick of its own.
+            let copy = short || matches!((self.kept_t, self.prior_period), (Some(k), Some(p)) if t - k < p / 48.0);
+            if self.paired && copy {
                 self.last_tick_t = Some(t);
                 return false;
             }
@@ -209,6 +227,7 @@ impl MidiFollower {
             }
         }
         self.last_tick_t = Some(t);
+        self.kept_t = Some(t);
         let k = if self.stopped {
             self.idle_tick += 1;
             self.idle_tick - 1
@@ -562,6 +581,37 @@ mod tests {
         assert_eq!(n, 8, "beat numbering after the halving");
         assert!(err.abs() < 0.003, "err {err}");
         assert!(g.downbeat_known && g.is_downbeat(8));
+    }
+
+    #[test]
+    fn a_late_copy_of_a_doubled_tick_is_not_a_tick() {
+        // As heard from the studio's clock source: every tick twice, the
+        // copy half a millisecond behind, but 3 to 6 ms behind whenever the
+        // sender is busy with notes. The copies must not be counted.
+        let mut f = MidiFollower::new(4);
+        f.start(0.0);
+        let p = 60.0 / 94.0;
+        let dt = p / 24.0;
+        let mut worst: f64 = 0.0;
+        for k in 0..(24 * 64) {
+            let t = k as f64 * dt;
+            f.tick(t);
+            let late = if k % 7 == 3 { 0.003 + (k % 4) as f64 * 0.001 } else { 0.0005 };
+            f.tick(t + late);
+            if k >= 24 * 8 {
+                let g = f.grid();
+                let n = k / 24;
+                worst = worst.max((g.beat_time(n) - n as f64 * p).abs());
+            }
+        }
+        assert!(f.paired());
+        let g = f.grid();
+        assert!((g.bpm() - 94.0).abs() < 0.2, "bpm {}", g.bpm());
+        assert!(worst < 0.002, "a beat was off by {} ms", worst * 1000.0);
+        let (n, err) = g.nearest_beat(60.0 * p);
+        assert_eq!(n, 60, "beat numbering drifted");
+        assert!(err.abs() < 0.002, "err {err}");
+        assert!(g.is_downbeat(60));
     }
 
     #[test]
