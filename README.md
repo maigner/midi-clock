@@ -96,12 +96,12 @@ is drawn into a buffer and written to `/dev/fb0`, touches are read from
 when something visible changes (measured: under 1 % of a core, even on a 4K
 framebuffer; the real-time threads do not see it).
 
-Six tabs share the top bar. The clock state, the tempo and the input level
+Seven tabs share the top bar. The clock state, the tempo and the input level
 meter are shown on the TEMPO tab only (the tempo is set there too); the
 other tabs show nothing in the top bar but xruns:
 
 ```
- [TEMPO] [KEY] [LEAD] [BASS] [DRUMS] [SETUP]   RUNNING   IN ████░░░
+ [TEMPO] [KEY] [LEAD] [BASS] [DRUMS] [SETUP] [MIDI]  RUNNING  IN ████░░░
  [ AUTO ]
  [MANUAL]        120.0 BPM
             TEMPO STRENGTH 0.41       CONF ██████░░
@@ -144,7 +144,7 @@ other tabs show nothing in the top bar but xruns:
 ### Key (KEY tab)
 
 ```
- [TEMPO] [KEY] [LEAD] [BASS] [DRUMS] [SETUP]
+ [TEMPO] [KEY] [LEAD] [BASS] [DRUMS] [SETUP] [MIDI]
  [ AUTO ]
  [MANUAL]          A MINOR
             TUNING +7c   ALSO C MAJOR       CONF ██████░░
@@ -189,7 +189,7 @@ other tabs show nothing in the top bar but xruns:
 ### Lead sequencer (LEAD tab)
 
 ```
- [TEMPO] [KEY] [LEAD] [BASS] [DRUMS] [SETUP]
+ [TEMPO] [KEY] [LEAD] [BASS] [DRUMS] [SETUP] [MIDI]
  LEN [1] [2] [4] [8]   BAR [1] [2] [3] [4] [5] [6] [7] [8] [🔒]
   C1  ■ □ □ □ ■ □ □ □ ■ □ □ □ ■ □ □ □      8 tracks x 16 steps of the shown bar
   D1  □ □ □ □ ■ □ □ □ □ □ □ □ ■ □ □ □      playhead column highlighted
@@ -271,12 +271,12 @@ other tabs show nothing in the top bar but xruns:
   No interface? `--no-audio` (or `audio.enabled = false`) runs UI and MIDI only.
 - `midi-clock --ui-snapshot shot.ppm --ui-size 800x480` renders the layout
   off-screen for any display size (writes the tempo, manual, lead,
-  bass, drums, setup and key pages).
+  bass, drums, setup, key and midi pages).
 
 ### Bass line (BASS tab)
 
 ```
- [TEMPO] [KEY] [LEAD] [BASS] [DRUMS] [SETUP]
+ [TEMPO] [KEY] [LEAD] [BASS] [DRUMS] [SETUP] [MIDI]
  LEN [1] [2] [4] [8]   BAR [1] [2] [3] [4] [5] [6] [7] [8] [🔒]
  [▲] G1  □ □ □ □ □ □ □ □ □ □ □ □ □ □ □ □   eight semitones, 16 steps of the shown bar
      ...                                    lowest note at the bottom
@@ -319,7 +319,7 @@ accented (the drums have no key and no per-step velocity: a hit is plain or
 accented, as on the machine); the kit has swing.
 
 ```
- [TEMPO] [KEY] [LEAD] [BASS] [DRUMS] [SETUP]
+ [TEMPO] [KEY] [LEAD] [BASS] [DRUMS] [SETUP] [MIDI]
  LEN [1] [2] [4] [8]   BAR [1] [2] [3] [4] [5] [6] [7] [8] [🔒]
  [  KICK  ] [ SNARE ] [  RIM  ] [ CLAP  ] [ CHAT  ]   ten pads, each with a row of
  [·········] [·········] ...                          dots: its steps in the shown bar
@@ -356,7 +356,7 @@ accented, as on the machine); the kit has swing.
 ### MIDI channels (SETUP tab)
 
 ```
- [TEMPO] [KEY] [LEAD] [BASS] [DRUMS] [SETUP]
+ [TEMPO] [KEY] [LEAD] [BASS] [DRUMS] [SETUP] [MIDI]
  LEAD    [-]      CH 10      [+]
  BASS    [-]      CH 1       [+]
  DRUMS   [-]      CH 10      [+]
@@ -369,6 +369,37 @@ accented, as on the machine); the kit has swing.
   started on, and it is saved with the patterns.
 - Every channel is only set here. The lead's channel belongs to the
   pattern, so each of the four patterns can have its own.
+
+### MIDI monitor (MIDI tab)
+
+```
+ [TEMPO] [KEY] [LEAD] [BASS] [DRUMS] [SETUP] [MIDI]
+ IN            ▶ 94.0 BPM     OUT           ▶ 94.0 BPM
+ [1][2][3][4][5][6][7][8]     [1][2][3][4][5][6][7][8]
+ [9][10]  ...        [16]     [9][10]  ...        [16]
+ CH1  ON  E3 90               CH10 ON  D1 115
+ CH1  OFF C3                  CH10 OFF F#1
+ CH1  BEND +1024              CH2  ON  A0 100
+```
+
+- What the MIDI input (left) and the MIDI output (right) are carrying right
+  now, as it is on the wire. Nothing can be set here.
+- **Clock**: the tempo of the clock ticks themselves (24 to the beat),
+  green while ticks go by, `NO CLOCK` without them. A master that sends
+  every tick twice shows twice the tempo here, while the TEMPO tab shows
+  the tempo that is made of it. The triangle or square in front is the
+  last transport message: Start or Continue, or Stop.
+- **Channels**: a channel's lamp flashes with every message on it and stays
+  dimly lit while one of its notes sounds; a lamp that never goes out is a
+  note that got no Note Off.
+- **Messages**: the latest ones in words, newest on top, dimmed after a few
+  seconds: notes with their velocity, controllers (`CC` number and value),
+  program changes, pitch bend, aftertouch, Start/Stop/Continue. Clock ticks
+  and active sensing are left out. The output's side shows everything that
+  is sent: the sequencers' notes, the transport and what MIDI thru passes
+  on.
+- `NO INPUT` / `NO OUTPUT` stands for a port that is not open (`[midi]
+  in_device` empty, MIDI disabled, or the device was not there at start).
 
 ### Working on the UI without the Pi
 
@@ -385,7 +416,8 @@ sequencer thread runs too; `--print-notes` logs its notes to stderr and
 current directory). Keys: `D` drummer on/off, `[` / `]` drummer tempo, `J`
 timing jitter, `K` cycle the key the imaginary band plays in (none, a sure
 C major, A minor, a doubtful G, a hopeless F# minor) so the KEY tab and the
-generators can be tried, `Q` quit.
+generators can be tried, `Q` quit. The MIDI tab shows the clock and the
+sequencer's notes as the output (there is no input in the simulator).
 
 To drive real synths and drum machines on the same machine, send the MIDI
 for real:

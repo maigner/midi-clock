@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
+use rtio::midi::Monitor;
 use rtio::MidiOut;
 use sequencer::{NoteOut, SeqState, SeqStats};
 use tracker::{Grid, HopInput, ManualClock, ManualConfig, Tracker, TrackerConfig};
@@ -54,16 +55,31 @@ fn heard(k: Option<(u8, key::Mode, f32)>) -> Option<key::KeyEstimate> {
 struct SimNotes {
     midi: Option<Arc<MidiOut>>,
     print: bool,
+    /// Without a MIDI port: the stand-in for its monitor, so that the MIDI
+    /// page has something to show.
+    wire: Arc<Mutex<Monitor>>,
 }
 impl NoteOut for SimNotes {
     fn note_on(&self, channel: u8, note: u8, vel: u8) -> bool {
         if self.print {
             eprintln!("note on  ch{:2} {:>4} vel {vel}", channel + 1, sequencer::note_name(note));
         }
-        self.midi.as_ref().is_none_or(|m| m.note_on(channel, note, vel).is_ok())
+        match &self.midi {
+            Some(m) => m.note_on(channel, note, vel).is_ok(),
+            None => {
+                self.wire.lock().unwrap().record(&[0x90 | (channel & 0x0F), note, vel], rtio::now());
+                true
+            }
+        }
     }
     fn note_off(&self, channel: u8, note: u8) -> bool {
-        self.midi.as_ref().is_none_or(|m| m.note_off(channel, note).is_ok())
+        match &self.midi {
+            Some(m) => m.note_off(channel, note).is_ok(),
+            None => {
+                self.wire.lock().unwrap().record(&[0x80 | (channel & 0x0F), note, 0], rtio::now());
+                true
+            }
+        }
     }
 }
 
@@ -180,6 +196,8 @@ fn main() -> Result<()> {
         None => None,
     };
     let stop = Arc::new(AtomicBool::new(false));
+    // What the MIDI page shows as the output when there is no MIDI port.
+    let sim_wire = Arc::new(Mutex::new(Monitor::new()));
     let clock_stats = Arc::new(midiclock::ClockStats::default());
     let clock_thread = midi_out.clone().map(|midi| {
         let live = live_shared.clone();
@@ -197,7 +215,7 @@ fn main() -> Result<()> {
         let live = live_shared.clone();
         let snap = seq_snapshot.clone();
         let stop = stop.clone();
-        let out = SimNotes { midi: midi_out.clone(), print: args.print_notes };
+        let out = SimNotes { midi: midi_out.clone(), print: args.print_notes, wire: sim_wire.clone() };
         std::thread::spawn(move || {
             let stats = SeqStats::default();
             let get_grid = || *live.lock().unwrap();
@@ -286,12 +304,17 @@ fn main() -> Result<()> {
                 }
             }
         }
-        // Fake MIDI tick counter (24 per beat while running) when there is no real clock thread.
+        // Fake MIDI ticks (24 per beat while running) when there is no real
+        // clock thread: counted, and noted for the MIDI page as each beat begins.
         if midi_out.is_none() && live.running {
             let n = live.first_beat_at_or_after(now) - 1;
             if n != last_tick_beat {
                 last_tick_beat = n;
                 ticks += 24;
+                let wire = sim_wire.lock().unwrap();
+                for k in 0..24 {
+                    wire.record(&[rtio::midi::CLOCK], live.beat_time(n) + k as f64 * live.period / 24.0);
+                }
             }
         }
         // --- frame -------------------------------------------------------------------
@@ -306,6 +329,11 @@ fn main() -> Result<()> {
                 level_db: level,
                 clipping: false,
                 midi_in: Grid::default(),
+                wire_in: None,
+                wire_out: Some(match &midi_out {
+                    Some(m) => m.monitor().activity(now),
+                    None => sim_wire.lock().unwrap().activity(now),
+                }),
                 peak_db: level,
                 xruns: 0,
                 ticks,

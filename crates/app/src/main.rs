@@ -83,6 +83,8 @@ fn snapshot(path: &std::path::Path, size: &str) -> Result<()> {
         clipping: false,
         peak_db: -18.0,
         midi_in: Grid::default(),
+        wire_in: None,
+        wire_out: None,
         xruns: 0,
         ticks: 12345,
         midi: true,
@@ -172,8 +174,29 @@ fn snapshot(path: &std::path::Path, size: &str) -> Result<()> {
     seq.apply(sequencer::SeqAction::KeyScale(sequencer::Scale::Dorian));
     let st8 = ui::Status { seq: Arc::new(seq), ..st7 };
     std::fs::write(&keym, ui::snapshot(w, h, &st8, Page::Key, None))?;
+    // the midi page: a master playing a synth line into the input, and the
+    // output carrying it on along with the clock and the sequencers' notes
+    let midip = path.with_extension("midi.ppm");
+    use rtio::midi::{Monitor, CLOCK, START};
+    let (wire_in, wire_out) = (Monitor::new(), Monitor::new());
+    for k in 0..200 {
+        let t = now - (200 - k) as f64 * (0.5 / 24.0);
+        wire_in.record(&[CLOCK], t);
+        wire_out.record(&[CLOCK], t);
+    }
+    wire_in.record(&[START], now - 9.0);
+    wire_out.record(&[START], now - 9.0);
+    for (age, msg) in [(8.0, [0xB0u8, 74, 96]), (5.0, [0x90, 57, 101]), (4.5, [0x80, 57, 0]), (2.0, [0xE0, 0, 72]), (1.0, [0x90, 60, 110]), (0.6, [0x80, 60, 0]), (0.05, [0x90, 64, 90])] {
+        wire_in.record(&msg, now - age);
+        wire_out.record(&msg, now - age);
+    }
+    for (age, msg) in [(0.9, [0x99u8, 36, 127]), (0.8, [0x89, 36, 0]), (0.5, [0x91, 33, 100]), (0.4, [0x99, 42, 80]), (0.3, [0x89, 42, 0]), (0.02, [0x99, 38, 115])] {
+        wire_out.record(&msg, now - age);
+    }
+    let st9 = ui::Status { mode: Mode::MidiIn, wire_in: Some(wire_in.activity(now)), wire_out: Some(wire_out.activity(now)), ..st.clone() };
+    std::fs::write(&midip, ui::snapshot(w, h, &st9, Page::Midi, None))?;
     eprintln!(
-        "wrote {}, {}, {}, {}, {}, {}, {} and {}",
+        "wrote {}, {}, {}, {}, {}, {}, {}, {} and {}",
         path.display(),
         manual.display(),
         seqp.display(),
@@ -181,7 +204,8 @@ fn snapshot(path: &std::path::Path, size: &str) -> Result<()> {
         drumsp.display(),
         setupp.display(),
         keyp.display(),
-        keym.display()
+        keym.display(),
+        midip.display()
     );
     Ok(())
 }
@@ -375,6 +399,8 @@ fn main() -> Result<()> {
     };
 
     let thru = if cfg.midi.thru { midi.clone() } else { None };
+    // The screen's MIDI page reads what the output sent from its monitor.
+    let wire_out = midi.clone();
     let midi_thread = midi.map(|midi| {
         let live = live.clone();
         let shared = shared.clone();
@@ -411,7 +437,9 @@ fn main() -> Result<()> {
             }
         }
     };
-    let midi_in_thread = midi_in.map(|mut port| {
+    // What arrives there, for the screen's MIDI page.
+    let wire_in = midi_in.as_ref().map(|_| Arc::new(rtio::midi::Monitor::new()));
+    let midi_in_thread = midi_in.zip(wire_in.clone()).map(|(mut port, wire)| {
         let live = live.clone();
         let shared = shared.clone();
         let bar_len = cfg.tempo.bar_len;
@@ -450,13 +478,22 @@ fn main() -> Result<()> {
                                     rtio::midi::START => f.start(t),
                                     rtio::midi::CONTINUE => f.cont(t),
                                     rtio::midi::STOP => f.stop(t),
+                                    // the other realtime bytes are for nobody but the screen
+                                    0xF8..=0xFF => {
+                                        wire.record(&[b], t);
+                                        continue;
+                                    }
                                     _ => {
-                                        if let (Some(out), Some(msg)) = (&thru, parser.push(b)) {
-                                            sent += u64::from(out.send(msg).is_ok());
+                                        if let Some(msg) = parser.push(b) {
+                                            wire.record(msg, t);
+                                            if let Some(out) = &thru {
+                                                sent += u64::from(out.send(msg).is_ok());
+                                            }
                                         }
                                         continue;
                                     }
                                 };
+                                wire.record(&[b], t);
                                 msgs += 1;
                                 changed |= c;
                             }
@@ -741,6 +778,7 @@ fn main() -> Result<()> {
                             }
                         }
                         let level = -(shared.level_milli_db.load(Ordering::Relaxed) as f32) / 1000.0;
+                        let now = rtio::now();
                         ui::Status {
                             mode: live.mode(),
                             live: **live.grid.load(),
@@ -750,11 +788,13 @@ fn main() -> Result<()> {
                             clipping: shared.clipping.load(Ordering::Relaxed),
                             peak_db: -(shared.peak_slow_milli_db.load(Ordering::Relaxed) as f32) / 1000.0,
                             midi_in: **live.midi_in_grid.load(),
+                            wire_in: wire_in.as_ref().map(|m| m.activity(now)),
+                            wire_out: wire_out.as_ref().map(|m| m.monitor().activity(now)),
                             xruns: shared.xruns.load(Ordering::Relaxed),
                             ticks: stats.ticks.load(Ordering::Relaxed),
                             midi: midi_on,
                             taps: manual.borrow().taps(),
-                            now: rtio::now(),
+                            now,
                             seq: seq.borrow().clone(),
                             key: **key_est.load(),
                             bpm_shown: None,

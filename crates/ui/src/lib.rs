@@ -102,6 +102,8 @@ pub struct Session {
     bpm_smooth: f64,
     bpm_printed: f64,
     bpm_at: f64,
+    /// The MIDI page's clock tempos, input and output, as printed.
+    wire_bpm: [Steady; 2],
 }
 
 /// Time constant of the smoothing of the big tempo number.
@@ -110,6 +112,34 @@ const BPM_SMOOTH_S: f64 = 2.0;
 const BPM_DEADBAND: f64 = 0.25;
 /// A change bigger than this (relock, manual +/-) is shown at once.
 const BPM_JUMP: f64 = 4.0;
+
+/// A tempo measured on the wire, made fit to print: smoothed over
+/// `WIRE_SMOOTH_S` (a change of `WIRE_JUMP` or more is taken at once), and
+/// the printed tenth of a BPM only moves when the smoothed tempo is nearly
+/// a whole tenth away, so that the last digit does not flicker between two.
+#[derive(Clone, Copy, Default)]
+struct Steady {
+    smooth: f64,
+    printed: f64,
+}
+
+const WIRE_SMOOTH_S: f64 = 1.0;
+const WIRE_JUMP: f64 = 1.0;
+const WIRE_STEP: f64 = 0.08;
+
+impl Steady {
+    fn update(&mut self, bpm: f64, dt: f64) -> f64 {
+        if (bpm - self.smooth).abs() >= WIRE_JUMP {
+            self.smooth = bpm;
+        } else {
+            self.smooth += (1.0 - (-dt / WIRE_SMOOTH_S).exp()) * (bpm - self.smooth);
+        }
+        if (self.smooth - self.printed).abs() > WIRE_STEP {
+            self.printed = (self.smooth * 10.0).round() / 10.0;
+        }
+        self.printed
+    }
+}
 
 #[derive(Clone, Copy)]
 struct PendingCell {
@@ -162,6 +192,7 @@ impl Session {
             bpm_smooth: 0.0,
             bpm_printed: 0.0,
             bpm_at: 0.0,
+            wire_bpm: [Steady::default(); 2],
         }
     }
 
@@ -223,6 +254,7 @@ impl Session {
                     Some(Hit::Button(Button::PageBass)) => self.page = Page::Bass,
                     Some(Hit::Button(Button::PageDrums)) => self.page = Page::Drums,
                     Some(Hit::Button(Button::PageSettings)) => self.page = Page::Settings,
+                    Some(Hit::Button(Button::PageMidi)) => self.page = Page::Midi,
                     // A pad tap carries where the clock is, so REC can put
                     // the hit on the nearest 16th.
                     Some(Hit::Button(Button::DrumPad(i))) => {
@@ -362,8 +394,15 @@ impl Session {
         self.seq = Some(status.seq.clone());
         self.key_auto = status.seq.key.auto;
         self.key_known = effective_key(&status.seq.key, status.key.as_ref()).is_some();
+        let dt = (now - self.bpm_at).clamp(0.0, 1.0);
         let bpm_shown = self.shown_bpm(now, status);
-        let status = &Status { bpm_shown: Some(bpm_shown), ..status.clone() };
+        let mut status = Status { bpm_shown: Some(bpm_shown), ..status.clone() };
+        for (steady, wire) in self.wire_bpm.iter_mut().zip([&mut status.wire_in, &mut status.wire_out]) {
+            if let Some(bpm) = wire.as_mut().and_then(|a| a.clock_bpm.as_mut()) {
+                *bpm = steady.update(*bpm, dt);
+            }
+        }
+        let status = &status;
         let view = View::build_with_touch(status, self.page, self.pressed, self.finger);
         if let Some((bar, _)) = view.seq_bars() {
             if !status.seq.bar_lock && bar != status.seq.shown_bar() {
@@ -468,7 +507,7 @@ pub fn run(
 
 fn dispatch(b: Button, t: f64, act: &mut impl FnMut(Action)) {
     let a = match b {
-        Button::PageTempo | Button::PageKey | Button::PageLead | Button::PageBass | Button::PageDrums | Button::PageSettings => return,
+        Button::PageTempo | Button::PageKey | Button::PageLead | Button::PageBass | Button::PageDrums | Button::PageSettings | Button::PageMidi => return,
         Button::ModeAuto => Action::SetMode(Mode::Auto),
         Button::ModeManual => Action::SetMode(Mode::Manual),
         Button::ModeMidiIn => Action::SetMode(Mode::MidiIn),

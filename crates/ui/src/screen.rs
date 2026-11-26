@@ -1,9 +1,10 @@
-//! Layout, rendering and hit testing. Six pages share a top bar: TEMPO
+//! Layout, rendering and hit testing. Seven pages share a top bar: TEMPO
 //! (the clock), KEY (the key of the music, heard or set), LEAD (the
 //! polyphonic step sequencer), BASS (the single-voice bass line), DRUMS
-//! (the pad-and-step-row drum kit) and SETUP (the MIDI channel of every
-//! instrument). Everything is placed relative to the display size so
-//! 800x480 and 1280x800 both work.
+//! (the pad-and-step-row drum kit), SETUP (the MIDI channel of every
+//! instrument) and MIDI (what the MIDI input and output are carrying).
+//! Everything is placed relative to the display size so 800x480 and
+//! 1280x800 both work.
 
 use embedded_graphics::mono_font::ascii::FONT_10X20;
 use embedded_graphics::mono_font::MonoTextStyle;
@@ -12,6 +13,7 @@ use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::{Arc, Circle, CornerRadii, Line, PrimitiveStyle, PrimitiveStyleBuilder, Rectangle, RoundedRectangle, Triangle};
 use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 
+use rtio::midi::Activity;
 use sequencer::{cover_map, drum_name, note_name, phrase_steps, BassParam, DrumParam, Instrument, Key, KeySetup, Param, Rhythm, Scale, SeqState, BASS_ROWS, BASS_TOP, DRUMS, PITCH_NAMES, STEPS, TRACKS};
 use tracker::{Grid, State};
 
@@ -44,6 +46,7 @@ pub enum Page {
     Bass,
     Drums,
     Settings,
+    Midi,
 }
 
 /// Snapshot of everything the screen shows. Built by the application.
@@ -56,6 +59,10 @@ pub struct Status {
     pub tracker: Grid,
     /// What the MIDI input's clock says (state `Idle` = no clock arriving).
     pub midi_in: Grid,
+    /// What the MIDI input and the MIDI output carried lately, as it was on
+    /// the wire (`None` = there is no such port).
+    pub wire_in: Option<Activity>,
+    pub wire_out: Option<Activity>,
     pub tempo_strength: f32,
     pub level_db: f32,
     /// The input hit full scale within the last second or so.
@@ -104,6 +111,7 @@ pub enum Button {
     PageBass,
     PageDrums,
     PageSettings,
+    PageMidi,
     ModeAuto,
     ModeManual,
     ModeMidiIn,
@@ -204,7 +212,7 @@ impl Button {
 
     fn page(self) -> Option<Page> {
         match self {
-            Button::PageTempo | Button::PageKey | Button::PageLead | Button::PageBass | Button::PageDrums | Button::PageSettings => None,
+            Button::PageTempo | Button::PageKey | Button::PageLead | Button::PageBass | Button::PageDrums | Button::PageSettings | Button::PageMidi => None,
             Button::ModeAuto
             | Button::ModeManual
             | Button::ModeMidiIn
@@ -297,14 +305,21 @@ const BASS_GROUPS: usize = BASS_PARAMS.len() + 1;
 const PAD_COLS: usize = DRUMS / 2;
 /// The page tabs of the top bar, with a short label for when the long ones
 /// do not fit the width.
-const TABS: [(Button, &str, &str); 6] = [
+const TABS: [(Button, &str, &str); 7] = [
     (Button::PageTempo, "TEMPO", "TMP"),
     (Button::PageKey, "KEY", "KEY"),
     (Button::PageLead, "LEAD", "LD"),
     (Button::PageBass, "BASS", "BS"),
     (Button::PageDrums, "DRUMS", "DR"),
     (Button::PageSettings, "SETUP", "SET"),
+    (Button::PageMidi, "MIDI", "MID"),
 ];
+/// MIDI page: a channel's lamp stays lit this long after a message, and a
+/// line of the log stays bright this long.
+const LAMP_S: f64 = 0.12;
+const FRESH_S: f64 = 3.0;
+/// The longest line of the log, in characters ("CH10 ON  C#-2 127").
+const MIDI_LINE: i32 = 17;
 /// Scales per row of the KEY page: the seven modes, then the rest.
 const SCALE_ROWS: [&[Scale]; 2] = [
     &[Scale::Major, Scale::Dorian, Scale::Phrygian, Scale::Lydian, Scale::Mixolydian, Scale::Minor, Scale::Locrian],
@@ -604,6 +619,100 @@ impl SettingsView {
     }
 }
 
+/// MIDI page content: what the input and the output are carrying.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MidiView {
+    /// The input, then the output.
+    ports: [PortView; 2],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PortView {
+    /// "IN", "OUT".
+    name: &'static str,
+    color: Rgb888,
+    /// The clock on the wire: "120.0 BPM", "NO CLOCK"; "NO INPUT" for a
+    /// port that is not there.
+    clock: String,
+    /// Clock ticks are going by.
+    ticking: bool,
+    /// The last transport message: Start or Continue (true), Stop (false).
+    playing: Option<bool>,
+    /// One lamp per channel.
+    lamps: [Lamp; 16],
+    /// The latest messages in words, newest first, and whether each is fresh.
+    lines: Vec<(String, bool)>,
+}
+
+/// A channel on the MIDI page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lamp {
+    Off,
+    /// A note is sounding.
+    Held,
+    /// A message went by just now.
+    On,
+}
+
+impl MidiView {
+    fn build(s: &Status) -> MidiView {
+        let port = |name: &'static str, color: Rgb888, missing: &str, a: &Option<Activity>| {
+            let Some(a) = a else {
+                return PortView { name, color, clock: missing.into(), ticking: false, playing: None, lamps: [Lamp::Off; 16], lines: Vec::new() };
+            };
+            let clock = match a.clock_bpm {
+                Some(bpm) => format!("{bpm:.1} BPM"),
+                None if a.clock => "CLOCK".into(),
+                None => "NO CLOCK".into(),
+            };
+            let mut lamps = [Lamp::Off; 16];
+            for (ch, lamp) in lamps.iter_mut().enumerate() {
+                *lamp = if s.now - a.last[ch] < LAMP_S {
+                    Lamp::On
+                } else if a.held[ch] != 0 {
+                    Lamp::Held
+                } else {
+                    Lamp::Off
+                };
+            }
+            let lines = a.log.iter().flatten().map(|l| (midi_line(l.bytes), s.now - l.t < FRESH_S)).collect();
+            PortView { name, color, clock, ticking: a.clock, playing: a.transport.map(|t| t != rtio::midi::STOP), lamps, lines }
+        };
+        MidiView { ports: [port("IN", MIDI_IN, "NO INPUT", &s.wire_in), port("OUT", GREEN, "NO OUTPUT", &s.wire_out)] }
+    }
+}
+
+/// A message of the MIDI page's log in words, `MIDI_LINE` characters at
+/// most: "CH10 ON  C1 100". `b` is the status byte and two data bytes (a
+/// SysEx has its length in the second byte).
+fn midi_line(b: [u8; 3]) -> String {
+    let (d1, d2) = (b[1], b[2]);
+    match b[0] {
+        0x80..=0xEF => {
+            let what = match b[0] & 0xF0 {
+                0x90 if d2 > 0 => format!("ON  {} {d2}", note_name(d1)),
+                0x80 | 0x90 => format!("OFF {}", note_name(d1)),
+                0xA0 => format!("AT  {} {d2}", note_name(d1)),
+                0xB0 => format!("CC  {d1} {d2}"),
+                0xC0 => format!("PRG {d1}"),
+                0xD0 => format!("AT  {d1}"),
+                _ => format!("BEND {:+}", ((d2 as i32) << 7 | d1 as i32) - 8192),
+            };
+            format!("CH{:<2} {what}", (b[0] & 0x0F) + 1)
+        }
+        0xF0 => format!("SYSEX {d1} BYTES"),
+        0xF1 => "TIME CODE".into(),
+        0xF2 => format!("SONG POS {}", (d2 as u32) << 7 | d1 as u32),
+        0xF3 => format!("SONG {d1}"),
+        0xF6 => "TUNE".into(),
+        rtio::midi::START => "START".into(),
+        rtio::midi::CONTINUE => "CONTINUE".into(),
+        rtio::midi::STOP => "STOP".into(),
+        0xFF => "RESET".into(),
+        x => format!("{x:02X}"),
+    }
+}
+
 /// Key page content: the key in effect and what the detector hears.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyView {
@@ -739,6 +848,7 @@ pub struct View {
     drums: Option<DrumView>,
     settings: Option<SettingsView>,
     key: Option<KeyView>,
+    midi: Option<MidiView>,
     /// Where the finger is, drawn as a marker (calibration aid).
     pub touch: Option<(i32, i32)>,
 }
@@ -846,6 +956,7 @@ impl View {
             drums: (page == Page::Drums).then(|| DrumView::build(s)),
             settings: (page == Page::Settings).then(|| SettingsView::build(s)),
             key: (page == Page::Key).then(|| KeyView::build(s)),
+            midi: (page == Page::Midi).then(|| MidiView::build(s)),
             touch,
         }
     }
@@ -892,6 +1003,23 @@ pub struct Screen {
     /// Settings page: the name and the channel readout of every instrument,
     /// in the order of `Instrument::all()`.
     setup_rows: Vec<(Rectangle, Rectangle)>,
+    /// MIDI page: the input's column, then the output's.
+    midi_cols: [MidiColumn; 2],
+    /// Text scale of the channel numbers in the lamps and of the log.
+    midi_lamp_k: u32,
+    midi_log_k: u32,
+    /// Height of a line of the log, and how many the log has room for.
+    midi_line_h: i32,
+    midi_lines: usize,
+}
+
+/// One port's part of the MIDI page: the heading line (name and clock), the
+/// lamps of the sixteen channels in two rows, and the log underneath.
+#[derive(Clone, Copy, Debug)]
+struct MidiColumn {
+    head: Rectangle,
+    lamps: [Rectangle; 16],
+    log: Rectangle,
 }
 
 impl Screen {
@@ -903,29 +1031,35 @@ impl Screen {
         let rect = |x: i32, y: i32, bw: i32, bh: i32| Rectangle::new(Point::new(x, y), Size::new(bw.max(1) as u32, bh.max(1) as u32));
         // --- top bar: page tabs -------------------------------------------------
         let top_h = (h as f64 * 0.13) as i32;
-        // Each tab is as wide as its label. The level meter sits at the
-        // right of the bar, its "IN" caption left of it, and the clock state
-        // ("LISTENING" is the longest) between it and the tabs: the tabs
-        // take the largest text (two lines of the small font at most) that
-        // leaves the state its room, and short labels if even one line of
-        // the long ones does not.
+        // Each tab is as wide as its label and some air around it. The level
+        // meter sits at the right of the bar, its "IN" caption left of it,
+        // and the clock state ("LISTENING" is the longest) between it and
+        // the tabs. The tabs take the largest text (two lines of the small
+        // font at most) that leaves the state room for its smallest; at
+        // that size as much air as leaves the state its largest; and short
+        // labels if even one line of the long ones does not fit.
+        let gap = (m / 2).max(2);
         let meter_w = (w as f64 * 0.12) as i32;
         let meter_x = w - m - meter_w;
         let state_end = meter_x - m - 20 * small as i32;
-        let tabs_w = |k: i32, long: bool| TABS.iter().map(|(_, l, s)| (if long { l } else { s }).len() as i32 * 10 * k + 3 * m).sum::<i32>() + m;
-        let fits = |k: i32, long: bool| tabs_w(k, long) + 9 * 10 <= state_end;
-        let (tab_k, long) = (1..=small.min(2) as i32).rev().map(|k| (k, true)).find(|&(k, l)| fits(k, l)).unwrap_or((1, false));
+        // (air inside a tab, distance to the next), roomy to tight
+        let airs = [(2 * m, m), (m + m / 2, gap), (m, gap)];
+        let tabs_end = |k: i32, long: bool, (pad, sep): (i32, i32)| m + TABS.iter().map(|(_, l, s)| (if long { l } else { s }).len() as i32 * 10 * k + pad + sep).sum::<i32>();
+        let state_k_at = |end: i32| (1..=small).rev().find(|k| 9 * 10 * *k as i32 <= state_end - end).unwrap_or(1);
+        // (`max_by_key` takes the last of equals: the roomiest)
+        let (tab_k, long, air) = (1..=small.min(2) as i32)
+            .rev()
+            .find_map(|k| airs.into_iter().rev().filter(|&a| tabs_end(k, true, a) + 9 * 10 <= state_end).max_by_key(|&a| state_k_at(tabs_end(k, true, a))).map(|a| (k, true, a)))
+            .unwrap_or((1, false, airs[1]));
         let tab_labels = TABS.map(|(_, l, s)| if long { l } else { s });
         let mut x = m;
         for ((b, _, _), label) in TABS.into_iter().zip(tab_labels) {
-            let tab_w = label.len() as i32 * 10 * tab_k + 2 * m;
+            let tab_w = label.len() as i32 * 10 * tab_k + air.0;
             buttons.push((b, rect(x, m, tab_w, top_h - m)));
-            x += tab_w + m;
+            x += tab_w + air.1;
         }
-        let tabs_end = x;
-        let state_cx = (tabs_end + state_end) / 2;
-        let state_avail = state_end - tabs_end;
-        let state_k = (1..=small).rev().find(|k| 9 * 10 * *k as i32 <= state_avail).unwrap_or(1);
+        let state_cx = (x + state_end) / 2;
+        let state_k = state_k_at(x);
         // --- tempo page ----------------------------------------------------------------
         // A column at the left: MIDI IN, AUTO, MANUAL and ONE, down to the tap row.
         let mode_w = (w as f64 * 0.17) as i32;
@@ -1005,7 +1139,6 @@ impl Screen {
         buttons.push((Button::DrumBarLock, r));
         // Parameters along the bottom of both pages, and the CLEAR /
         // CPT pair in the last group.
-        let gap = (m / 2).max(2);
         let yp = (h as f64 * 0.86) as i32;
         let hp = h - m - yp;
         let group_w = param_group_w(w, m, SEQ_GROUPS);
@@ -1111,6 +1244,28 @@ impl Screen {
             buttons.push((Button::NoteLeadPlus, rect(gx + pm_w5 + gap + value_w + gap, y, pm_w5, row_h)));
             setup_rows.push((rect(m, y, name_w, row_h), rect(gx + pm_w5 + gap, y, value_w, row_h)));
         }
+        // --- midi page -----------------------------------------------------------------
+        // Two columns, the input at the left and the output at the right. In
+        // each: a heading line (the port's name and its clock), the sixteen
+        // channels' lamps in two rows of eight, and the latest messages in
+        // what is left of the height. The columns stand well apart, so that
+        // the input's clock does not read on into the output's name.
+        let col_sep = 3 * m;
+        let col_w = (w - 2 * m - col_sep) / 2;
+        let head_h = 20 * small as i32;
+        let lamp_y = by + head_h + gap;
+        let lamp_w = (col_w - 7 * gap) / 8;
+        let lamp_h = ((h as f64 * 0.075) as i32).max(20);
+        let midi_lamp_k = (1..=small).rev().find(|k| 2 * 10 * *k as i32 <= lamp_w - gap && 20 * *k as i32 <= lamp_h - gap).unwrap_or(1);
+        let log_y = lamp_y + 2 * lamp_h + gap + m;
+        let midi_log_k = (1..=small).rev().find(|k| MIDI_LINE * 10 * *k as i32 <= col_w - m).unwrap_or(1);
+        let midi_line_h = 20 * midi_log_k as i32 + gap;
+        let midi_lines = ((h - m - log_y - gap) / midi_line_h).max(0) as usize;
+        let midi_cols = [0, 1].map(|i| {
+            let cx = m + i * (col_w + col_sep);
+            let lamps = std::array::from_fn(|ch| rect(cx + (ch as i32 % 8) * (lamp_w + gap), lamp_y + (ch as i32 / 8) * (lamp_h + gap), lamp_w, lamp_h));
+            MidiColumn { head: rect(cx, by, col_w, head_h), lamps, log: rect(cx, log_y, col_w, h - m - log_y) }
+        });
         Self {
             w,
             h,
@@ -1136,6 +1291,11 @@ impl Screen {
             captions: [(len_cap, "LEN"), (bar_cap, "BAR")],
             tab_labels,
             setup_rows,
+            midi_cols,
+            midi_lamp_k,
+            midi_log_k,
+            midi_line_h,
+            midi_lines,
         }
     }
 
@@ -1292,6 +1452,7 @@ impl Screen {
                 Button::PageBass => (self.tab_labels[3].into(), (v.page == Page::Bass).then_some(TEXT)),
                 Button::PageDrums => (self.tab_labels[4].into(), (v.page == Page::Drums).then_some(TEXT)),
                 Button::PageSettings => (self.tab_labels[5].into(), (v.page == Page::Settings).then_some(TEXT)),
+                Button::PageMidi => (self.tab_labels[6].into(), (v.page == Page::Midi).then_some(TEXT)),
                 Button::ModeAuto => ("AUTO".into(), (v.mode == Mode::Auto).then_some(AUTO)),
                 Button::ModeManual => ("MANUAL".into(), (v.mode == Mode::Manual).then_some(MANUAL)),
                 Button::ModeMidiIn => {
@@ -1423,7 +1584,7 @@ impl Screen {
                     self.text(c, &format!("XRUNS {}", v.xruns), Point::new(meter_x - m - (30 * s) as i32, cy), s, RED, Alignment::Right);
                 }
             }
-            Page::Key | Page::Lead | Page::Bass | Page::Drums | Page::Settings => {
+            Page::Key | Page::Lead | Page::Bass | Page::Drums | Page::Settings | Page::Midi => {
                 if v.xruns > 0 {
                     self.text(c, &format!("XRUNS {}", v.xruns), Point::new(w - m, cy), s, RED, Alignment::Right);
                 }
@@ -1454,6 +1615,11 @@ impl Screen {
             Page::Settings => {
                 if let Some(q) = &v.settings {
                     self.render_settings(c, q);
+                }
+            }
+            Page::Midi => {
+                if let Some(q) = &v.midi {
+                    self.render_midi(c, q);
                 }
             }
         }
@@ -1878,6 +2044,49 @@ impl Screen {
             self.text(c, &row.value, value_r.center(), k, row.color, Alignment::Center);
         }
     }
+
+    fn render_midi(&self, c: &mut Canvas, q: &MidiView) {
+        let (m, k) = (self.m, self.small);
+        let corner = Size::new(m as u32 / 2, m as u32 / 2);
+        for (col, p) in self.midi_cols.iter().zip(&q.ports) {
+            // --- heading: the port's name, and at the right its clock with
+            // a play triangle or a stop square for the last transport message
+            let (left, right) = (col.head.top_left.x, col.head.top_left.x + col.head.size.width as i32);
+            let cy = col.head.center().y;
+            self.text(c, p.name, Point::new(left, cy), k, p.color, Alignment::Left);
+            self.text(c, &p.clock, Point::new(right, cy), k, if p.ticking { GREEN } else { DIM }, Alignment::Right);
+            if let Some(playing) = p.playing {
+                let d = 12 * k as i32;
+                let x = right - p.clock.len() as i32 * 10 * k as i32 - m - d;
+                if playing {
+                    let tri = Triangle::new(Point::new(x, cy - d / 2), Point::new(x, cy + d / 2), Point::new(x + d, cy));
+                    let _ = tri.into_styled(PrimitiveStyle::with_fill(GREEN)).draw(c);
+                } else {
+                    let _ = c.fill_solid(&Rectangle::new(Point::new(x, cy - d / 2), Size::new(d as u32, d as u32)), RED);
+                }
+            }
+            // --- the channels: bright while a message goes by, dimmer while a note sounds
+            for (ch, (r, lamp)) in col.lamps.iter().zip(p.lamps).enumerate() {
+                let (fill, fg) = match lamp {
+                    Lamp::On => (p.color, BG),
+                    Lamp::Held => (dim(p.color), TEXT),
+                    Lamp::Off => (PANEL, DIM),
+                };
+                let _ = RoundedRectangle::with_equal_corners(*r, corner).into_styled(PrimitiveStyle::with_fill(fill)).draw(c);
+                self.text(c, &(ch + 1).to_string(), r.center(), self.midi_lamp_k, fg, Alignment::Center);
+            }
+            // --- the latest messages, newest on top, the old ones dimmed
+            let rr = RoundedRectangle::with_equal_corners(col.log, Size::new(m as u32, m as u32));
+            let _ = rr.into_styled(PrimitiveStyle::with_fill(PANEL_DISABLED)).draw(c);
+            let gap = (m / 2).max(2);
+            let chars = ((col.log.size.width as i32 - m) / (10 * self.midi_log_k as i32)).max(0) as usize;
+            for (i, (line, fresh)) in p.lines.iter().take(self.midi_lines).enumerate() {
+                let y = col.log.top_left.y + gap + i as i32 * self.midi_line_h + self.midi_line_h / 2;
+                let line = &line[..line.len().min(chars)];
+                self.text(c, line, Point::new(col.log.top_left.x + m / 2, y), self.midi_log_k, if *fresh { TEXT } else { DIM }, Alignment::Left);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1900,6 +2109,8 @@ mod tests {
             live: Grid { running: true, t0: 100.0, n0: 0, period: 0.5, state: State::Running, confidence: 0.8, ..Grid::default() },
             tracker: Grid { running: true, t0: 100.0, n0: 0, period: 0.5, state: State::Running, confidence: 0.8, ..Grid::default() },
             midi_in: Grid::default(),
+            wire_in: None,
+            wire_out: None,
             tempo_strength: 0.4,
             level_db: -18.0,
             clipping: false,
@@ -1926,7 +2137,7 @@ mod tests {
         for (w, h) in [(800usize, 480usize), (480, 320), (1024, 600), (1280, 800), (320, 240)] {
             let s = Screen::new(w, h);
             let bb = Rectangle::new(Point::zero(), Size::new(w as u32, h as u32));
-            for page in [Page::Tempo, Page::Key, Page::Lead, Page::Bass, Page::Drums, Page::Settings] {
+            for page in [Page::Tempo, Page::Key, Page::Lead, Page::Bass, Page::Drums, Page::Settings, Page::Midi] {
                 let on_page: Vec<_> = s.buttons.iter().filter(|(b, _)| b.page().map_or(true, |p| p == page)).collect();
                 for (i, (b, r)) in on_page.iter().enumerate() {
                     assert_eq!(r.intersection(&bb), *r, "{b:?} outside {w}x{h}");
@@ -1936,7 +2147,8 @@ mod tests {
                 }
             }
             assert_eq!(s.hit(w as i32 / 2, (h as f64 * 0.72) as i32, Page::Tempo), Some(Hit::Button(Button::Tap)));
-            // the six tabs in a row across the top, all inside the screen
+            // the seven tabs in a row across the top, all inside the screen,
+            // MIDI last, right of SETUP
             let tabs: Vec<_> = TABS.iter().map(|(b, _, _)| s.buttons.iter().find(|(x, _)| x == b).unwrap().1).collect();
             for (t1, t2) in tabs.iter().zip(&tabs[1..]) {
                 assert!(t2.top_left.x >= t1.top_left.x + t1.size.width as i32 && t2.top_left.y == t1.top_left.y);
@@ -1944,7 +2156,13 @@ mod tests {
             let last = tabs[TABS.len() - 1];
             assert!(last.top_left.x + (last.size.width as i32) <= w as i32 - s.m, "tabs run off the screen at {w}x{h}");
             let tc = last.center();
-            assert_eq!(s.hit(tc.x, tc.y, Page::Drums), Some(Hit::Button(Button::PageSettings)));
+            assert_eq!(s.hit(tc.x, tc.y, Page::Drums), Some(Hit::Button(Button::PageMidi)));
+            let sc = tabs[TABS.len() - 2].center();
+            assert_eq!(s.hit(sc.x, sc.y, Page::Midi), Some(Hit::Button(Button::PageSettings)));
+            // every label fits its tab at the size the tabs were laid out for
+            for (r, label) in tabs.iter().zip(s.tab_labels) {
+                assert!(label.len() as i32 * 10 <= r.size.width as i32 - s.m, "{label} does not fit its tab at {w}x{h}");
+            }
             let kc = tabs[1].center();
             assert_eq!(s.hit(kc.x, kc.y, Page::Tempo), Some(Hit::Button(Button::PageKey)));
             // key page: the twelve roots in a row across the width, the scales
@@ -2445,6 +2663,208 @@ mod tests {
             let mut c = Canvas::new(w, h, w * 4, PixelFormat::XRGB8888, Rotation::R0);
             s.render(&mut c, &v2);
         }
+    }
+
+    #[test]
+    fn the_seventh_tab_costs_the_panel_no_text_size() {
+        // On the 1280x800 panel the tabs are in the double-size font and the
+        // clock state next to them too; 800x480 has single-size tabs and
+        // the double-size state. Long labels on both.
+        for (w, h, tab_k, state_k) in [(1280usize, 800usize, 2, 2), (800, 480, 1, 2)] {
+            let s = Screen::new(w, h);
+            assert_eq!(s.tab_labels, ["TEMPO", "KEY", "LEAD", "BASS", "DRUMS", "SETUP", "MIDI"]);
+            assert_eq!(s.state_k, state_k, "state at {w}x{h}");
+            for (b, label, _) in TABS {
+                let r = s.buttons.iter().find(|(x, _)| *x == b).unwrap().1;
+                // the size `button` draws the label at: the largest that fits
+                let k = (1..=s.small as i32).rev().find(|k| label.len() as i32 * 10 * k <= r.size.width as i32 - s.m).unwrap_or(1);
+                assert_eq!(k, tab_k, "{label} at {w}x{h}");
+            }
+            // "LISTENING" at that size stays clear of the tabs and of the meter's caption
+            let half = 9 * 10 * s.state_k as i32 / 2;
+            let tabs_end = s.buttons.iter().find(|(b, _)| *b == Button::PageMidi).map(|(_, r)| r.top_left.x + r.size.width as i32).unwrap();
+            assert!(s.state_cx - half >= tabs_end, "state under the tabs at {w}x{h}");
+            assert!(s.state_cx + half <= w as i32 - s.m - s.meter_w - s.m - 20 * s.small as i32, "state under the meter at {w}x{h}");
+        }
+        // small screens fall back to the short labels
+        assert_eq!(Screen::new(480, 320).tab_labels, ["TMP", "KEY", "LD", "BS", "DR", "SET", "MID"]);
+    }
+
+    /// A port that carried a clock at 120 BPM, a Start and a few messages
+    /// up to `now`.
+    fn wire(now: f64, msgs: &[(f64, [u8; 3])]) -> Activity {
+        let m = rtio::midi::Monitor::new();
+        for k in 0..200 {
+            m.record(&[rtio::midi::CLOCK], now - (200 - k) as f64 * (0.5 / 24.0));
+        }
+        m.record(&[rtio::midi::START], now - 60.0);
+        for (age, msg) in msgs {
+            m.record(msg, now - age);
+        }
+        m.activity(now)
+    }
+
+    #[test]
+    fn midi_view_shows_what_the_ports_carry() {
+        let mut st = status();
+        // no ports: both columns say so
+        let v = View::build_with_touch(&st, Page::Midi, None, None);
+        let q = v.midi.as_ref().unwrap();
+        assert_eq!((q.ports[0].name, q.ports[0].clock.as_str()), ("IN", "NO INPUT"));
+        assert_eq!((q.ports[1].name, q.ports[1].clock.as_str()), ("OUT", "NO OUTPUT"));
+        assert!(q.ports.iter().all(|p| !p.ticking && p.playing.is_none() && p.lines.is_empty() && p.lamps == [Lamp::Off; 16]));
+        assert!(View::build(&st, None).midi.is_none(), "only built for its page");
+        // an input that is there but silent
+        st.wire_in = Some(Activity::default());
+        let v = View::build_with_touch(&st, Page::Midi, None, None);
+        assert_eq!(v.midi.as_ref().unwrap().ports[0].clock, "NO CLOCK");
+        // a master playing: a held note on channel 1, a drum hit on channel
+        // 10 just now, a controller a while ago
+        st.wire_in = Some(wire(st.now, &[(10.0, [0xB2, 74, 96]), (1.0, [0x90, 61, 100]), (0.05, [0x99, 36, 127])]));
+        st.wire_out = Some(wire(st.now, &[(0.5, [0x90, 60, 90]), (0.3, [0x80, 60, 0]), (0.2, [rtio::midi::STOP, 0, 0])]));
+        let v = View::build_with_touch(&st, Page::Midi, None, None);
+        let q = v.midi.as_ref().unwrap();
+        let (i, o) = (&q.ports[0], &q.ports[1]);
+        assert_eq!((i.clock.as_str(), i.ticking, i.playing), ("120.0 BPM", true, Some(true)));
+        assert_eq!((o.clock.as_str(), o.ticking, o.playing), ("120.0 BPM", true, Some(false)));
+        assert_eq!((i.lamps[0], i.lamps[9], i.lamps[2], i.lamps[1]), (Lamp::Held, Lamp::On, Lamp::Off, Lamp::Off));
+        assert_eq!(o.lamps, [Lamp::Off; 16], "the note has ended");
+        let lines: Vec<_> = i.lines.iter().map(|(l, fresh)| (l.as_str(), *fresh)).collect();
+        assert_eq!(lines, [("CH10 ON  C1 127", true), ("CH1  ON  C#3 100", true), ("CH3  CC  74 96", false), ("START", false)]);
+        let lines: Vec<_> = o.lines.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(lines, ["STOP", "CH1  OFF C3", "CH1  ON  C3 90", "START"]);
+        // the flash is over a moment later (the drum's note is still on, it
+        // never got a Note Off), and only then does the view change
+        let mut st2 = st.clone();
+        st2.now += 0.02;
+        st2.level_db = -3.0;
+        st2.ticks += 100;
+        assert_eq!(View::build_with_touch(&st2, Page::Midi, None, None), v);
+        st2.now += 0.2;
+        let v2 = View::build_with_touch(&st2, Page::Midi, None, None);
+        assert_ne!(v2, v);
+        assert_eq!(v2.midi.as_ref().unwrap().ports[0].lamps[9], Lamp::Held);
+        // the clock stops arriving, and what was played grows old
+        st2.now += 5.0;
+        st2.wire_in = st2.wire_in.map(|a| Activity { clock: false, clock_bpm: None, ..a });
+        let v3 = View::build_with_touch(&st2, Page::Midi, None, None);
+        let i = &v3.midi.as_ref().unwrap().ports[0];
+        assert_eq!((i.clock.as_str(), i.ticking), ("NO CLOCK", false));
+        assert!(i.lines.iter().all(|(_, fresh)| !fresh));
+        // every kind of message in words, none longer than a line of the log
+        for (msg, text) in [
+            ([0x8F, 0, 64], "CH16 OFF C-2"),
+            ([0x9F, 1, 127], "CH16 ON  C#-2 127"),
+            ([0x90, 60, 0], "CH1  OFF C3"),
+            ([0xA9, 37, 127], "CH10 AT  C#1 127"),
+            ([0xB0, 123, 0], "CH1  CC  123 0"),
+            ([0xC4, 12, 0], "CH5  PRG 12"),
+            ([0xD4, 99, 0], "CH5  AT  99"),
+            ([0xEF, 0, 0], "CH16 BEND -8192"),
+            ([0xE0, 0, 64], "CH1  BEND +0"),
+            ([0xF0, 64, 0], "SYSEX 64 BYTES"),
+            ([0xF2, 1, 2], "SONG POS 257"),
+            ([0xF3, 5, 0], "SONG 5"),
+            ([rtio::midi::CONTINUE, 0, 0], "CONTINUE"),
+            ([0xFF, 0, 0], "RESET"),
+            ([0xF9, 0, 0], "F9"),
+        ] {
+            assert_eq!(midi_line(msg), text);
+            assert!(text.len() as i32 <= MIDI_LINE, "{text}");
+        }
+    }
+
+    #[test]
+    fn midi_page_fits_and_renders_at_all_sizes() {
+        let st = status();
+        // a note on each of the channels 1 to 12, one every 50 ms, the last just now
+        let notes: Vec<(f64, [u8; 3])> = (0..12u8).map(|k| (0.01 + (11 - k) as f64 * 0.05, [0x90 | k, 1, 127])).collect();
+        let st = Status { wire_in: Some(wire(st.now, &notes)), wire_out: Some(wire(st.now, &[(0.4, [rtio::midi::STOP, 0, 0])])), ..st };
+        let v = View::build_with_touch(&st, Page::Midi, None, None);
+        for (w, h) in [(1280usize, 800usize), (800, 480), (1024, 600), (480, 320), (320, 240)] {
+            let s = Screen::new(w, h);
+            let bb = Rectangle::new(Point::zero(), Size::new(w as u32, h as u32));
+            let tabs_bottom = s.buttons.iter().find(|(b, _)| *b == Button::PageMidi).map(|(_, r)| r.top_left.y + r.size.height as i32).unwrap();
+            let (i, o) = (s.midi_cols[0], s.midi_cols[1]);
+            // the input's column left of the output's, neither under the tabs
+            assert!(i.head.top_left.x + (i.head.size.width as i32) < o.head.top_left.x);
+            assert!(o.head.top_left.x + (o.head.size.width as i32) <= w as i32 - s.m);
+            for col in [i, o] {
+                let mut parts = vec![col.head, col.log];
+                parts.extend(col.lamps);
+                for (k, r) in parts.iter().enumerate() {
+                    assert_eq!(r.intersection(&bb), *r, "outside {w}x{h}");
+                    assert!(r.top_left.y >= tabs_bottom, "under the tabs at {w}x{h}");
+                    for r2 in &parts[k + 1..] {
+                        assert!(r.intersection(r2).is_zero_sized(), "{r:?} overlaps {r2:?} at {w}x{h}");
+                    }
+                }
+                // two rows of eight lamps, wide and high enough for "16"
+                let (l0, l7, l8) = (col.lamps[0], col.lamps[7], col.lamps[8]);
+                assert_eq!((l0.top_left.x, l0.top_left.y), (col.head.top_left.x, l7.top_left.y));
+                assert!(l8.top_left.y > l0.top_left.y && l8.top_left.x == l0.top_left.x);
+                assert!(l7.top_left.x + (l7.size.width as i32) <= col.head.top_left.x + col.head.size.width as i32);
+                if w >= 480 {
+                    assert!(2 * 10 * s.midi_lamp_k as i32 <= l0.size.width as i32 && 20 * s.midi_lamp_k as i32 <= l0.size.height as i32, "lamps too small at {w}x{h}");
+                }
+                // the log holds a few lines, all of them inside it
+                assert!(s.midi_lines >= 4, "{} log lines at {w}x{h}", s.midi_lines);
+                assert!(s.midi_lines as i32 * s.midi_line_h <= col.log.size.height as i32);
+            }
+            // the panel shows whole lines in its ordinary font
+            if (w, h) == (1280, 800) || (w, h) == (800, 480) {
+                assert_eq!(s.midi_log_k, s.small);
+                assert!(MIDI_LINE * 10 * s.midi_log_k as i32 <= i.log.size.width as i32 - s.m);
+            }
+            // nothing is touchable under the tabs on this page
+            let c0 = i.lamps[0].center();
+            assert_eq!(s.hit(c0.x, c0.y, Page::Midi), None);
+            let mut c = Canvas::new(w, h, w * 4, PixelFormat::XRGB8888, Rotation::R0);
+            s.render(&mut c, &v);
+            // a lamp that is on is drawn in the port's colour, a quiet one is not
+            let px = |c: &Canvas, r: &Rectangle| {
+                let p = r.top_left + Point::new(r.size.width as i32 / 2, 1);
+                let at = (p.y as usize * w + p.x as usize) * 4;
+                let b = c.bytes();
+                Rgb888::new(b[at + 2], b[at + 1], b[at])
+            };
+            assert_eq!(px(&c, &i.lamps[11]), MIDI_IN, "channel 12 just played at {w}x{h}");
+            assert_eq!(px(&c, &i.lamps[0]), dim(MIDI_IN), "channel 1 holds a note at {w}x{h}");
+            assert_eq!(px(&c, &i.lamps[15]), PANEL);
+            assert_eq!(px(&c, &o.lamps[0]), PANEL);
+            // and without ports
+            s.render(&mut c, &View::build_with_touch(&status(), Page::Midi, None, None));
+        }
+    }
+
+    #[test]
+    fn the_midi_tab_opens_its_page_and_the_tempo_on_it_holds_still() {
+        use crate::{Action, Session, TouchEvent, UiConfig};
+        let (w, h) = (1280usize, 800usize);
+        let screen = Screen::new(w, h);
+        let mut ses = Session::new(&UiConfig::default(), Canvas::new(w, h, w * 4, PixelFormat::XRGB8888, Rotation::R0));
+        let mut got = Vec::new();
+        let tab = screen.buttons.iter().find(|(b, _)| *b == Button::PageMidi).unwrap().1.center();
+        ses.touch(TouchEvent::Down { x: tab.x, y: tab.y, t: 1.0 }, Mode::Auto, &mut |a: Action| got.push(a));
+        ses.touch(TouchEvent::Up { t: 1.1 }, Mode::Auto, &mut |a: Action| got.push(a));
+        assert_eq!(ses.page(), Page::Midi);
+        assert!(got.is_empty(), "a tab is no action");
+        // a clock whose measured tempo wobbles by a few hundredths is printed
+        // steady (our own clock stands still, so no beat lamp redraws the page)
+        let mut st = status();
+        st.live.running = false;
+        let mut drawn = 0;
+        for k in 0..100 {
+            st.now += 0.04;
+            let bpm = 93.95 + if k % 2 == 0 { 0.04 } else { -0.04 };
+            st.wire_in = Some(Activity { clock: true, clock_bpm: Some(bpm), ..Activity::default() });
+            drawn += usize::from(ses.frame(st.now, &st, &mut |a: Action| got.push(a)));
+        }
+        assert!(drawn <= 3, "redrawn {drawn} times");
+        // a real change shows at once
+        st.now += 0.04;
+        st.wire_in = Some(Activity { clock: true, clock_bpm: Some(120.0), ..Activity::default() });
+        assert!(ses.frame(st.now, &st, &mut |a: Action| got.push(a)));
     }
 
     #[test]

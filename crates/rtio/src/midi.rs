@@ -1,5 +1,6 @@
-//! MIDI output and input, and a parser that cuts an input's byte stream
-//! into messages. The output has two backends behind one type:
+//! MIDI output and input, a parser that cuts an input's byte stream into
+//! messages, and a monitor that remembers what went over a port lately for
+//! the screen. The output has two backends behind one type:
 //!
 //! * ALSA rawmidi (`hw:...`), the shortest path to a USB endpoint. This is
 //!   what runs on the Pi.
@@ -14,6 +15,7 @@ use alsa::Direction;
 use anyhow::{Context, Result};
 use std::ffi::CString;
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 pub const CLOCK: u8 = 0xF8;
@@ -34,6 +36,8 @@ enum Backend {
 pub struct MidiOut {
     backend: Mutex<Backend>,
     name: String,
+    /// Everything that was written, for the screen.
+    monitor: Monitor,
 }
 
 impl MidiOut {
@@ -50,7 +54,7 @@ impl MidiOut {
         }
         let rm = Rawmidi::new(name, Direction::Playback, false)
             .with_context(|| format!("opening MIDI output {name}"))?;
-        Ok(Self { backend: Mutex::new(Backend::Raw(rm)), name: name.to_string() })
+        Ok(Self { backend: Mutex::new(Backend::Raw(rm)), name: name.to_string(), monitor: Monitor::new() })
     }
 
     /// Create an ALSA sequencer client called `client` with one output port
@@ -68,11 +72,16 @@ impl MidiOut {
             .context("creating ALSA sequencer port")?;
         let id = seq.client_id().unwrap_or(-1);
         let name = format!("{client}:out ({id}:{port})");
-        Ok(Self { backend: Mutex::new(Backend::Seq { seq, port }), name })
+        Ok(Self { backend: Mutex::new(Backend::Seq { seq, port }), name, monitor: Monitor::new() })
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// What this output sent lately.
+    pub fn monitor(&self) -> &Monitor {
+        &self.monitor
     }
 
     /// Subscribe the sequencer port to a destination, like `aconnect`.
@@ -134,7 +143,6 @@ impl MidiOut {
                     }
                     off += n;
                 }
-                Ok(())
             }
             Backend::Seq { seq, port } => {
                 let mut ev = seq_event(bytes)?;
@@ -142,9 +150,11 @@ impl MidiOut {
                 ev.set_subs();
                 ev.set_direct();
                 seq.event_output_direct(&mut ev).context("sequencer event output")?;
-                Ok(())
             }
         }
+        // Still under the lock: the monitor has one writer at a time.
+        self.monitor.record(bytes, crate::time::now());
+        Ok(())
     }
 
     pub fn clock(&self) -> Result<()> {
@@ -321,6 +331,189 @@ impl Parser {
     }
 }
 
+/// Clock ticks the tempo on the wire is measured over (four beats): long
+/// enough that the millisecond a USB port is late or early with a tick does
+/// not show.
+const TEMPO_TICKS: u64 = 96;
+/// The fewest ticks a tempo is worked out from, when the clock has just begun.
+const TEMPO_MIN_TICKS: u64 = 6;
+/// Tick times kept: more than `TEMPO_TICKS`, so that a reader finds both ends
+/// of its span untouched by the ticks arriving while it reads.
+const TICK_RING: usize = 128;
+/// No tick for this long and there is no clock (20 BPM has a tick every
+/// 125 ms); the tick that ends such a pause begins the tempo measurement anew.
+const CLOCK_GAP_S: f64 = 0.5;
+/// Messages kept, and how many of them a snapshot hands out.
+const LOG_RING: usize = 16;
+pub const LOG_SHOWN: usize = 8;
+
+/// What went over one MIDI port lately, for the screen: the clock's ticks
+/// and tempo, the last transport message, when each channel last carried
+/// something, the notes sounding and the latest messages. Written by
+/// whoever owns the port, one message at a time (`MidiOut` does it under
+/// its lock), read by anyone at any time. Atomics only: the writer never
+/// waits and never allocates.
+pub struct Monitor {
+    /// Clock ticks so far.
+    ticks: AtomicU64,
+    /// Times of the last `TICK_RING` ticks (f64 bits), tick `n` at `n % TICK_RING`.
+    tick_t: [AtomicU64; TICK_RING],
+    /// The tick the clock began with after its last pause.
+    run_from: AtomicU64,
+    /// The last of Start, Continue and Stop (0 = none yet).
+    transport: AtomicU8,
+    /// Messages logged so far: everything but clock ticks and active sensing.
+    msgs: AtomicU64,
+    /// The last `LOG_RING` of them, message `n` at `n % LOG_RING`: the time
+    /// in ms above the status byte and two data bytes.
+    log: [AtomicU64; LOG_RING],
+    /// Per channel, the time of its last message (f64 bits).
+    chan_t: [AtomicU64; 16],
+    /// Per channel, one bit per note that is on.
+    held: [[AtomicU64; 2]; 16],
+}
+
+/// One message of a `Monitor`'s log.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Logged {
+    /// When it went over the port (monotonic seconds, to the millisecond).
+    pub t: f64,
+    /// The status byte and up to two data bytes. A System Exclusive message
+    /// has its length in the second byte instead.
+    pub bytes: [u8; 3],
+}
+
+/// A `Monitor` at one moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Activity {
+    /// Clock ticks so far.
+    pub ticks: u64,
+    /// Ticks are going by.
+    pub clock: bool,
+    /// The clock's tempo as it is on the wire, 24 ticks to the beat; `None`
+    /// without a clock and for its first few ticks.
+    pub clock_bpm: Option<f64>,
+    /// The last of `START`, `CONTINUE` and `STOP`, if there was one.
+    pub transport: Option<u8>,
+    /// Messages so far other than clock ticks and active sensing.
+    pub msgs: u64,
+    /// The latest of them, newest first.
+    pub log: [Option<Logged>; LOG_SHOWN],
+    /// Per channel, when it last carried a message (`NEG_INFINITY` = never).
+    pub last: [f64; 16],
+    /// Per channel, the notes that are on: bit `n` is note `n`.
+    pub held: [u128; 16],
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        Self { ticks: 0, clock: false, clock_bpm: None, transport: None, msgs: 0, log: [None; LOG_SHOWN], last: [f64::NEG_INFINITY; 16], held: [0; 16] }
+    }
+}
+
+impl Default for Monitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Monitor {
+    pub fn new() -> Self {
+        Self {
+            ticks: AtomicU64::new(0),
+            tick_t: std::array::from_fn(|_| AtomicU64::new(0)),
+            run_from: AtomicU64::new(0),
+            transport: AtomicU8::new(0),
+            msgs: AtomicU64::new(0),
+            log: std::array::from_fn(|_| AtomicU64::new(0)),
+            chan_t: std::array::from_fn(|_| AtomicU64::new(f64::NEG_INFINITY.to_bits())),
+            held: std::array::from_fn(|_| [AtomicU64::new(0), AtomicU64::new(0)]),
+        }
+    }
+
+    /// Take note of one complete message that went over the port at `t`.
+    /// Never call this from two threads at once.
+    #[inline]
+    pub fn record(&self, msg: &[u8], t: f64) {
+        use Ordering::{Relaxed, Release};
+        let Some(&status) = msg.first() else { return };
+        let data = |i: usize| msg.get(i).copied().unwrap_or(0) & 0x7F;
+        match status {
+            CLOCK => {
+                let n = self.ticks.load(Relaxed);
+                let after_a_pause = match n.checked_sub(1) {
+                    Some(p) => t - f64::from_bits(self.tick_t[p as usize % TICK_RING].load(Relaxed)) > CLOCK_GAP_S,
+                    None => true,
+                };
+                if after_a_pause {
+                    self.run_from.store(n, Relaxed);
+                }
+                self.tick_t[n as usize % TICK_RING].store(t.to_bits(), Relaxed);
+                self.ticks.store(n + 1, Release);
+                return;
+            }
+            // Active sensing says nothing but "still here", three times a second.
+            0xFE => return,
+            START | CONTINUE | STOP => self.transport.store(status, Relaxed),
+            0x80..=0xEF => {
+                let ch = (status & 0x0F) as usize;
+                self.chan_t[ch].store(t.to_bits(), Relaxed);
+                let (word, bit) = (&self.held[ch][(data(1) >> 6) as usize], 1u64 << (data(1) & 63));
+                match status & 0xF0 {
+                    0x90 if data(2) > 0 => {
+                        word.fetch_or(bit, Relaxed);
+                    }
+                    0x80 | 0x90 => {
+                        word.fetch_and(!bit, Relaxed);
+                    }
+                    // all sound off, all notes off and the mode changes that imply it
+                    0xB0 if data(1) == 120 || data(1) >= 123 => {
+                        for w in &self.held[ch] {
+                            w.store(0, Relaxed);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        let (d1, d2) = if status == 0xF0 { (msg.len().min(255) as u8, 0) } else { (data(1), data(2)) };
+        let ms = (t.max(0.0) * 1000.0).round() as u64 & (u64::MAX >> 24);
+        let n = self.msgs.load(Relaxed);
+        self.log[n as usize % LOG_RING].store(ms << 24 | (status as u64) << 16 | (d1 as u64) << 8 | d2 as u64, Relaxed);
+        self.msgs.store(n + 1, Release);
+    }
+
+    /// What the port carried up to `now`.
+    pub fn activity(&self, now: f64) -> Activity {
+        use Ordering::{Acquire, Relaxed};
+        let mut a = Activity { ticks: self.ticks.load(Acquire), msgs: self.msgs.load(Acquire), ..Activity::default() };
+        let tick_at = |n: u64| f64::from_bits(self.tick_t[n as usize % TICK_RING].load(Relaxed));
+        if let Some(last) = a.ticks.checked_sub(1) {
+            let t_last = tick_at(last);
+            a.clock = now - t_last < CLOCK_GAP_S;
+            // The tempo of the ticks since the clock began, the last `TEMPO_TICKS` at most.
+            let first = self.run_from.load(Relaxed).max(last.saturating_sub(TEMPO_TICKS));
+            let n = last.saturating_sub(first);
+            let span = t_last - tick_at(first);
+            if a.clock && n >= TEMPO_MIN_TICKS && span > 0.0 {
+                a.clock_bpm = Some(n as f64 * 60.0 / 24.0 / span);
+            }
+        }
+        a.transport = Some(self.transport.load(Relaxed)).filter(|&b| b != 0);
+        let shown = a.msgs.min(LOG_SHOWN as u64);
+        for (k, slot) in (0..shown).zip(a.log.iter_mut()) {
+            let v = self.log[(a.msgs - 1 - k) as usize % LOG_RING].load(Relaxed);
+            *slot = Some(Logged { t: (v >> 24) as f64 / 1000.0, bytes: [(v >> 16) as u8, (v >> 8) as u8, v as u8] });
+        }
+        for (ch, (last, held)) in a.last.iter_mut().zip(a.held.iter_mut()).enumerate() {
+            *last = f64::from_bits(self.chan_t[ch].load(Relaxed));
+            *held = (self.held[ch][1].load(Relaxed) as u128) << 64 | self.held[ch][0].load(Relaxed) as u128;
+        }
+        a
+    }
+}
+
 /// Human-readable list of rawmidi ports on all cards in `dir`.
 fn list_ports(dir: Direction) -> Vec<String> {
     let mut out = Vec::new();
@@ -400,5 +593,90 @@ mod tests {
         assert_eq!(parse(&long), [[0x90, 60, 100]]);
         // a SysEx cut off by another message is dropped, the message is not
         assert_eq!(parse(&[0xF0, 1, 2, 0x90, 60, 100, 0xF7]), [[0x90, 60, 100]]);
+    }
+
+    #[test]
+    fn the_monitor_measures_the_clock_on_the_wire() {
+        let m = Monitor::new();
+        assert_eq!(m.activity(1.0), Activity::default());
+        // 120 BPM: a tick every 1/48 s
+        let dt = 0.5 / 24.0;
+        for k in 0..5 {
+            m.record(&[CLOCK], 10.0 + k as f64 * dt);
+        }
+        let a = m.activity(10.0 + 5.0 * dt);
+        assert!(a.clock && a.clock_bpm.is_none() && a.ticks == 5, "too few ticks for a tempo: {a:?}");
+        for k in 5..400 {
+            m.record(&[CLOCK], 10.0 + k as f64 * dt);
+        }
+        let t = 10.0 + 400.0 * dt;
+        let a = m.activity(t);
+        assert_eq!(a.ticks, 400);
+        assert!((a.clock_bpm.unwrap() - 120.0).abs() < 1e-6, "{a:?}");
+        assert!(a.log.iter().all(Option::is_none) && a.msgs == 0, "ticks are not logged");
+        // the clock stops: no clock, no tempo
+        let a = m.activity(t + 1.0);
+        assert!(!a.clock && a.clock_bpm.is_none());
+        // and comes back at 90 BPM: the pause is not part of the tempo
+        let dt = 60.0 / 90.0 / 24.0;
+        for k in 0..12 {
+            m.record(&[CLOCK], t + 5.0 + k as f64 * dt);
+        }
+        let a = m.activity(t + 5.0 + 12.0 * dt);
+        assert!((a.clock_bpm.unwrap() - 90.0).abs() < 1e-6, "{a:?}");
+        // every tick sent twice, half a millisecond apart, is twice the tempo on the wire
+        let m = Monitor::new();
+        for k in 0..200 {
+            m.record(&[CLOCK], 1.0 + k as f64 * dt);
+            m.record(&[CLOCK], 1.0005 + k as f64 * dt);
+        }
+        let a = m.activity(1.0 + 200.0 * dt);
+        assert!((a.clock_bpm.unwrap() - 180.0).abs() < 0.5, "{a:?}");
+    }
+
+    #[test]
+    fn the_monitor_knows_the_notes_that_sound_and_the_latest_messages() {
+        let m = Monitor::new();
+        m.record(&[START], 1.0);
+        m.record(&[0x99, 36, 100], 1.25);
+        m.record(&[0x90, 100, 64], 1.5);
+        m.record(&[0xFE], 1.6);
+        m.record(&[0xB3, 7, 127], 1.75);
+        let a = m.activity(2.0);
+        assert_eq!((a.msgs, a.ticks, a.transport), (4, 0, Some(START)));
+        assert_eq!(a.held[9], 1 << 36);
+        assert_eq!(a.held[0], 1 << 100);
+        assert_eq!((a.last[9], a.last[0], a.last[3], a.last[1]), (1.25, 1.5, 1.75, f64::NEG_INFINITY));
+        // newest first, the time to the millisecond
+        let log: Vec<_> = a.log.iter().flatten().map(|l| (l.t, l.bytes)).collect();
+        assert_eq!(log, [(1.75, [0xB3, 7, 127]), (1.5, [0x90, 100, 64]), (1.25, [0x99, 36, 100]), (1.0, [START, 0, 0])]);
+        // a note ends with Note Off or with a Note On of velocity 0
+        m.record(&[0x89, 36, 0], 2.0);
+        m.record(&[0x90, 100, 0], 2.0);
+        let a = m.activity(2.0);
+        assert_eq!((a.held[9], a.held[0]), (0, 0));
+        // ... or with All Notes Off
+        m.record(&[0x92, 60, 1], 2.0);
+        m.record(&[0x92, 127, 1], 2.0);
+        assert_eq!(m.activity(2.0).held[2], 1 << 60 | 1 << 127);
+        m.record(&[0xB2, 123, 0], 2.0);
+        assert_eq!(m.activity(2.0).held[2], 0);
+        // a SysEx is logged with its length, a short message with what it has
+        m.record(&[0xF0, 0x7F, 0x7F, 6, 2, 0xF7], 3.0);
+        m.record(&[0xC5, 12], 3.0);
+        m.record(&[STOP], 3.0);
+        let a = m.activity(3.0);
+        assert_eq!(a.transport, Some(STOP));
+        assert_eq!(a.log[0].unwrap().bytes, [STOP, 0, 0]);
+        assert_eq!(a.log[1].unwrap().bytes, [0xC5, 12, 0]);
+        assert_eq!(a.log[2].unwrap().bytes, [0xF0, 6, 0]);
+        // only the latest are handed out, however many there were
+        for k in 0..100u8 {
+            m.record(&[0xB0, 1, k], 4.0);
+        }
+        let a = m.activity(4.0);
+        assert_eq!(a.msgs, 112);
+        let vals: Vec<u8> = a.log.iter().flatten().map(|l| l.bytes[2]).collect();
+        assert_eq!(vals, (100 - LOG_SHOWN as u8..100).rev().collect::<Vec<_>>());
     }
 }
